@@ -55,7 +55,7 @@ function collectTests(projectPath, playwrightCmd = 'npx playwright') {
       }
 
       const projects = extractProjects(json);
-      const { files, total } = extractTests(json, projectPath);
+      const { files, total, descriptions } = extractTests(json, projectPath);
       const errorFiles = extractErrorFiles(json);
 
       const hasErrors = Array.isArray(json.errors) && json.errors.length > 0;
@@ -74,7 +74,7 @@ function collectTests(projectPath, playwrightCmd = 'npx playwright') {
         return reject(err);
       }
 
-      const result = { files, total, projects };
+      const result = { files, total, projects, descriptions };
       if (errorFiles.length) result.errorFiles = errorFiles;
       resolve(result);
     });
@@ -139,8 +139,23 @@ function extractProjects(json) {
   return [...new Set(names)];
 }
 
+function descriptionFromSpec(spec) {
+  const tests = Array.isArray(spec && spec.tests) ? spec.tests : [];
+  for (const test of tests) {
+    const annotations = Array.isArray(test && test.annotations) ? test.annotations : [];
+    for (const annotation of annotations) {
+      if (!annotation || annotation.type !== 'description') continue;
+      if (typeof annotation.description !== 'string') continue;
+      const description = annotation.description.trim();
+      if (description) return description;
+    }
+  }
+  return '';
+}
+
 function extractTests(json, projectPath) {
   const files = {};
+  const descriptions = {};
   let total = 0;
   const seen = new Set();
   const base = projectPath ? path.resolve(projectPath) : '';
@@ -198,6 +213,8 @@ function extractTests(json, projectPath) {
       if (!files[file]) files[file] = [];
       files[file].push(id);
       total++;
+      const description = descriptionFromSpec(spec);
+      if (description) descriptions[id] = description;
     }
 
     const children = Array.isArray(suite.suites) ? suite.suites : [];
@@ -206,7 +223,7 @@ function extractTests(json, projectPath) {
 
   const suites = (json && Array.isArray(json.suites)) ? json.suites : [];
   for (const s of suites) visitSuite(s, [], '');
-  return { files, total };
+  return { files, total, descriptions };
 }
 
 function extractErrorFiles(json) {
@@ -219,4 +236,4 @@ function extractErrorFiles(json) {
   return [...new Set(files)];
 }
 
-module.exports = { collectTests, getCached, setCached, clearCached };
+module.exports = { collectTests, extractTests, getCached, setCached, clearCached };

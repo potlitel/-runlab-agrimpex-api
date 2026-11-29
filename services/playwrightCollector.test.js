@@ -1,0 +1,72 @@
+const { test } = require('node:test');
+const assert = require('node:assert');
+const { extractTests } = require('./playwrightCollector');
+
+function report(spec) {
+  return {
+    config: { rootDir: '/kit', projects: [{ name: 'chromium' }] },
+    suites: [
+      {
+        title: 'a.spec.ts',
+        file: 'a.spec.ts',
+        specs: [spec],
+      },
+    ],
+  };
+}
+
+test('extractTests conserva la descripción de spec.tests[].annotations', () => {
+  const json = report({
+    title: 'VP1: abre el modal',
+    file: 'a.spec.ts',
+    tests: [
+      {
+        projectName: 'chromium',
+        annotations: [
+          { type: 'description', description: '  Describe: vista previa. Prepara: Mariel. Verifica: sin descarga.  ' },
+        ],
+      },
+    ],
+  });
+
+  const result = extractTests(json, '/kit');
+  assert.equal(result.total, 1);
+  assert.deepEqual(result.files, {
+    'a.spec.ts': ['a.spec.ts::VP1: abre el modal'],
+  });
+  assert.deepEqual(result.descriptions, {
+    'a.spec.ts::VP1: abre el modal':
+      'Describe: vista previa. Prepara: Mariel. Verifica: sin descarga.',
+  });
+});
+
+test('extractTests devuelve un mapa vacío cuando no hay anotaciones', () => {
+  const json = report({
+    title: 'test sin descripción',
+    file: 'a.spec.ts',
+    tests: [{ projectName: 'chromium', annotations: [] }],
+  });
+
+  const result = extractTests(json, '/kit');
+  assert.equal(result.total, 1);
+  assert.deepEqual(result.descriptions, {});
+});
+
+test('extractTests ignora descriptions vacías y anotaciones de otro tipo', () => {
+  const json = report({
+    title: 'test con anotaciones auxiliares',
+    file: 'a.spec.ts',
+    tests: [
+      {
+        projectName: 'chromium',
+        annotations: [
+          { type: 'issue', description: 'QY-123' },
+          { type: 'description', description: '   ' },
+        ],
+      },
+    ],
+  });
+
+  const result = extractTests(json, '/kit');
+  assert.deepEqual(result.descriptions, {});
+});

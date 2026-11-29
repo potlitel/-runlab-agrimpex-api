@@ -8,6 +8,7 @@ const express = require('express');
 
 process.env.RUNLABQA_DOCKER_TRANSPORT = 'agent';
 const testControl = require('../services/testControl');
+const { clearCached } = require('../services/playwrightCollector');
 const router = require('./tests');
 
 const original = {
@@ -46,7 +47,9 @@ function server(config) {
     next();
   });
   app.use('/api/tests', router);
-  return http.createServer(app);
+  const srv = http.createServer(app);
+  srv.testDir = dir;
+  return srv;
 }
 
 function req(srv, method, urlPath, body) {
@@ -157,5 +160,46 @@ test('3.1 /tests/abort enruta la corrida remota a testControl', async () => {
   assert.equal(res.status, 200);
   assert.equal(res.body.remote, true);
   assert.equal(calls[0].context.profileId, 'p1');
+  srv.close();
+});
+
+test('descriptions viaja en /collect, /cached y se reemplaza al recollectar', async () => {
+  clearCached('p1');
+  testControl.isRemoteRunning = () => false;
+  testControl.collect = async () => ({
+    files: { 'a.spec.ts': ['a.spec.ts::uno'] },
+    total: 1,
+    projects: ['chromium'],
+    descriptions: { 'a.spec.ts::uno': 'Describe: Uno. Prepara: NA. Verifica: OK.' },
+  });
+  const srv = server({ projectPath: '/kit' });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+
+  const collected = await req(srv, 'GET', '/api/tests/collect');
+  assert.equal(collected.status, 200);
+  assert.equal(collected.body.total, 1);
+  assert.deepEqual(collected.body.descriptions, {
+    'a.spec.ts::uno': 'Describe: Uno. Prepara: NA. Verifica: OK.',
+  });
+
+  const cached = await req(srv, 'GET', '/api/tests/cached');
+  assert.deepEqual(cached.body.descriptions, collected.body.descriptions);
+
+  const onDisk = JSON.parse(
+    fs.readFileSync(path.join(srv.testDir, 'data', 'last-collection.json'), 'utf-8'),
+  );
+  assert.deepEqual(onDisk.descriptions, collected.body.descriptions);
+
+  testControl.collect = async () => ({
+    files: { 'a.spec.ts': ['a.spec.ts::uno'] },
+    total: 1,
+    projects: ['chromium'],
+    descriptions: { 'a.spec.ts::uno': 'Describe: Nuevo. Prepara: NA. Verifica: OK.' },
+  });
+  await req(srv, 'GET', '/api/tests/collect');
+  const refreshed = await req(srv, 'GET', '/api/tests/cached');
+  assert.deepEqual(refreshed.body.descriptions, {
+    'a.spec.ts::uno': 'Describe: Nuevo. Prepara: NA. Verifica: OK.',
+  });
   srv.close();
 });

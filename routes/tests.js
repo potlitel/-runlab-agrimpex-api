@@ -13,6 +13,18 @@ function getConfig(req) {
   return JSON.parse(fs.readFileSync(req.profile.config, 'utf-8'));
 }
 
+function emptyCatalog() {
+  return { files: {}, total: 0, timestamp: null, projects: [], descriptions: {} };
+}
+
+function withDescriptions(data) {
+  const descriptions =
+    data && data.descriptions && typeof data.descriptions === 'object'
+      ? data.descriptions
+      : {};
+  return { ...data, descriptions };
+}
+
 function getRunnerCmd(cfg) {
   // playwrightCmd preferido; pytestCmd deprecado (lectura tolerante)
   if (cfg && cfg.playwrightCmd) return cfg.playwrightCmd;
@@ -42,17 +54,18 @@ function resolveEnvVars(req, entornoName, envFile, projectPath) {
 // Returns last collection from memory or disk (fast — no CLI re-run)
 router.get('/cached', (req, res) => {
   const mem = getCached(req.profile.id);
-  if (mem) return res.json(mem);
+  if (mem) return res.json(withDescriptions(mem));
 
   const cachePath = req.profile.collection;
-  if (!fs.existsSync(cachePath)) return res.json({ files: {}, total: 0, timestamp: null, projects: [] });
+  if (!fs.existsSync(cachePath)) return res.json(emptyCatalog());
   try {
     const data = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
     if (!data.projects) data.projects = [];
-    setCached(req.profile.id, data);
-    res.json(data);
+    const normalized = withDescriptions(data);
+    setCached(req.profile.id, normalized);
+    res.json(normalized);
   } catch {
-    res.json({ files: {}, total: 0, timestamp: null, projects: [] });
+    res.json(emptyCatalog());
   }
 });
 
@@ -77,6 +90,7 @@ router.get('/collect', async (req, res) => {
       files: result.files,
       total: result.total || 0,
       projects: result.projects || [],
+      descriptions: result.descriptions || {},
       ...(result.errorFiles ? { errorFiles: result.errorFiles } : {})
     };
 
