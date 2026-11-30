@@ -35,7 +35,7 @@ function publicConfig(config) {
 }
 
 function openNativeDialog(type, startPath) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const safe = (startPath || '').replace(/'/g, "''").replace(/`/g, '').replace(/\$/g, '');
 
     if (process.platform === 'win32') {
