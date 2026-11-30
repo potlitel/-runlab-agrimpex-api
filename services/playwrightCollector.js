@@ -55,7 +55,7 @@ function collectTests(projectPath, playwrightCmd = 'npx playwright') {
       }
 
       const projects = extractProjects(json);
-      const { files, total, descriptions } = extractTests(json, projectPath);
+      const { files, total, descriptions, testProjects } = extractTests(json, projectPath);
       const errorFiles = extractErrorFiles(json);
 
       const hasErrors = Array.isArray(json.errors) && json.errors.length > 0;
@@ -74,7 +74,7 @@ function collectTests(projectPath, playwrightCmd = 'npx playwright') {
         return reject(err);
       }
 
-      const result = { files, total, projects, descriptions };
+      const result = { files, total, projects, descriptions, testProjects: testProjects || {} };
       if (errorFiles.length) result.errorFiles = errorFiles;
       resolve(result);
     });
@@ -156,6 +156,7 @@ function descriptionFromSpec(spec) {
 function extractTests(json, projectPath) {
   const files = {};
   const descriptions = {};
+  const testProjects = {};
   let total = 0;
   const seen = new Set();
   const base = projectPath ? path.resolve(projectPath) : '';
@@ -179,6 +180,15 @@ function extractTests(json, projectPath) {
       return rel || path.basename(abs);
     }
     return String(filePath).replace(/\\/g, '/');
+  }
+
+  function addTestProjects(id, spec) {
+    const pwTests = Array.isArray(spec && spec.tests) ? spec.tests : [];
+    if (!testProjects[id]) testProjects[id] = [];
+    for (const t of pwTests) {
+      const name = t && (t.projectName || t.projectId) ? String(t.projectName || t.projectId).trim() : '';
+      if (name && !testProjects[id].includes(name)) testProjects[id].push(name);
+    }
   }
 
   function visitSuite(suite, ancestors, inheritedFile) {
@@ -208,11 +218,16 @@ function extractTests(json, projectPath) {
       if (!file || !specTitle) continue;
       const fullTitle = nextAncestors.concat([specTitle]).join(' › ');
       const id = `${file}::${fullTitle}`;
-      if (seen.has(id)) continue;
+      if (seen.has(id)) {
+        // Mismo test en otro proyecto: conservar una sola fila, acumular proyectos.
+        addTestProjects(id, spec);
+        continue;
+      }
       seen.add(id);
       if (!files[file]) files[file] = [];
       files[file].push(id);
       total++;
+      addTestProjects(id, spec);
       const description = descriptionFromSpec(spec);
       if (description) descriptions[id] = description;
     }
@@ -223,7 +238,7 @@ function extractTests(json, projectPath) {
 
   const suites = (json && Array.isArray(json.suites)) ? json.suites : [];
   for (const s of suites) visitSuite(s, [], '');
-  return { files, total, descriptions };
+  return { files, total, descriptions, testProjects };
 }
 
 function extractErrorFiles(json) {

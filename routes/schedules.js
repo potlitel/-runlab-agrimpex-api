@@ -13,6 +13,9 @@ function sanitize(body, existing = {}) {
   if (body.testIds !== undefined) s.testIds = Array.isArray(body.testIds) ? body.testIds.filter(Boolean) : [];
   if (body.repeat !== undefined) s.repeat = Math.max(1, Number(body.repeat) || 1);
   if (body.useDocker !== undefined) s.useDocker = !!body.useDocker;
+  if (body.waitForApps !== undefined) s.waitForApps = body.waitForApps === true;
+  if (body.requireApps !== undefined) s.requireApps = body.requireApps === true;
+  if (body.autoStart !== undefined) s.autoStart = body.autoStart === true;
   if (body.project !== undefined) {
     const project = String(body.project).trim();
     if (project) s.project = project; else delete s.project;
@@ -58,6 +61,7 @@ router.post('/', (req, res) => {
   const list = loadFrom(req.profile.schedules);
   const s = sanitize(req.body, {
     id: uid(), enabled: true, days: [], testIds: [], repeat: 1, useDocker: false,
+    waitForApps: false, requireApps: false, autoStart: false,
     params: {}, paramsByTest: {}, lastRun: null, createdAt: new Date().toISOString()
   });
   if (!s.time) return res.status(400).json({ error: 'Hora (HH:MM) requerida' });

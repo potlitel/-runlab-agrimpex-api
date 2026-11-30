@@ -4,6 +4,7 @@ const { isRunning } = require('./playwrightRunner');
 const dockerControl = require('./dockerControl');
 const testControl = require('./testControl');
 const pm = require('./profileManager');
+const { monitor: appRuntimeMonitor } = require('./appRuntimeMonitor');
 
 let io = null;
 let lastTickMinute = null;
@@ -113,6 +114,32 @@ async function trigger(schedule, paths, ioOverride) {
   const env = buildEnv(cfg, schedule);
   const runnerCmd = getRunnerCmd(cfg);
   const scope = resolveScope(schedule);
+
+  const runtimeWait = schedule.waitForApps === true || (schedule.waitForApps === undefined && cfg.waitForApps === true);
+  const runtimeRequire = schedule.requireApps === true || (schedule.requireApps === undefined && cfg.requireApps === true);
+  const runtimeAutoStart = schedule.autoStart === true;
+  if (runtimeWait) {
+    const ready = await appRuntimeMonitor.ensureAppsReady(pid, {
+      autoStart: runtimeAutoStart,
+      timeoutMs: Number(process.env.RUNLABQA_RUNTIME_APPS_WAIT_MS) || 30000,
+    });
+    if (activeIo) activeIo.to(`profile:${pid}`).emit('runtime:apps-status', ready.snapshot);
+    if (!ready.ok) {
+      const message = `Programación "${schedule.name}": aplicaciones bajo prueba no listas`;
+      if (runtimeRequire) {
+        emitLog(activeIo, pid, message, 'error');
+        return { ok: false, reason: 'apps-not-ready', snapshot: ready.snapshot };
+      }
+      emitLog(activeIo, pid, `${message}; la ejecución continúa por configuración`, 'warn');
+      if (activeIo) activeIo.to(`profile:${pid}`).emit('execution:warning', {
+        profileId: pid,
+        message,
+        kind: 'runtime-apps-not-ready',
+        scheduleId: schedule.id,
+        snapshot: ready.snapshot,
+      });
+    }
+  }
 
   if (schedule.useDocker && cfg.seleniumRemoteUrl) {
     emitLog(activeIo, pid, `"${schedule.name}": levantando Selenium en Docker...`);

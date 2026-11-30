@@ -4,6 +4,35 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { resetProjectData, samePath } = require('../services/projectData');
+const {
+  configDefaults,
+  normalizeRuntimeApps,
+  normalizeRuntimeOptions,
+  redactSecrets,
+} = require('../services/runtimeAppConfig');
+
+const RUNTIME_APP_PUBLIC_KEYS = [
+  'id', 'name', 'cwd', 'healthUrl', 'startCommand', 'autoStart',
+  'healthExpected', 'startTimeoutMs', 'stopCommand',
+];
+
+// Nunca devolver campos arbitrarios (p. ej. `env`, tokens o secretos) dentro de
+// las apps bajo prueba; la configuración se guarda tal cual y aquí se proyecta.
+function publicConfig(config) {
+  const copy = { ...config };
+  if (Array.isArray(copy.runtimeApps)) {
+    copy.runtimeApps = copy.runtimeApps.map((app) => {
+      if (!app || typeof app !== 'object') return {};
+      const out = {};
+      for (const key of RUNTIME_APP_PUBLIC_KEYS) {
+        if (app[key] === undefined) continue;
+        out[key] = typeof app[key] === 'string' ? redactSecrets(app[key]) : app[key];
+      }
+      return out;
+    });
+  }
+  return copy;
+}
 
 function openNativeDialog(type, startPath) {
   return new Promise((resolve) => {
@@ -47,14 +76,22 @@ function openNativeDialog(type, startPath) {
       proc.on('error', () => resolve(null));
 
     } else {
+      if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+        return reject(new Error('El explorador nativo no está disponible en este entorno (servidor/headless). Ingresa la ruta manualmente.'));
+      }
       const args = type === 'folder'
         ? ['--file-selection', '--directory', '--title=Seleccionar carpeta']
         : ['--file-selection', '--title=Seleccionar archivo .env'];
       const proc = spawn('zenity', args);
       let out = '';
       proc.stdout.on('data', d => { out += d.toString(); });
-      proc.on('close', () => resolve(out.trim() || null));
-      proc.on('error', () => resolve(null));
+      proc.on('close', (code) => {
+        const selected = out.trim() || null;
+        if (selected) return resolve(selected);
+        // code 1 puede ser cancelación; sin salida y sin display ya se manejó arriba.
+        resolve(null);
+      });
+      proc.on('error', () => reject(new Error('El explorador nativo no está disponible en este entorno. Ingresa la ruta manualmente.')));
     }
   });
 }
@@ -208,7 +245,7 @@ router.get('/', (req, res) => {
   try {
     const config = readConfig(req.profile.config);
     res.json({
-      ...config,
+      ...publicConfig(config),
       projectFeatures: {
         mcp: detectProjectMcp(config.projectPath || '')
       }
@@ -223,7 +260,7 @@ router.post('/', (req, res) => {
     const {
       projectPath, envPath, playwrightCmd, pytestCmd,
       txtFolderPath, seleniumRemoteUrl, errorImagesPath, jsonDataPath,
-      workstationId, evidence
+      workstationId, evidence, runtimeApps, waitForApps, requireApps
     } = req.body;
 
     let prevProjectPath = '';
@@ -252,6 +289,30 @@ router.post('/', (req, res) => {
     }
 
     const projectChanged = !samePath(prevProjectPath, projectPath);
+
+    // Apps bajo prueba: nunca se infieren de `projectPath` ni del README del
+    // kit. Sólo se aceptan las declaradas explícitamente y se validan.
+    const defaults = configDefaults();
+    let nextRuntimeApps = Array.isArray(prevConfig.runtimeApps)
+      ? prevConfig.runtimeApps
+      : defaults.runtimeApps;
+    if (runtimeApps !== undefined) {
+      const normalized = normalizeRuntimeApps(runtimeApps, {
+        projectPath: projectPath !== undefined ? projectPath : prevProjectPath,
+      });
+      if (normalized.errors.length) {
+        return res.status(400).json({
+          error: normalized.errors[0].error,
+          appId: normalized.errors[0].id || undefined,
+          errors: normalized.errors,
+        });
+      }
+      nextRuntimeApps = normalized.apps;
+    }
+    const nextRuntimeOptions = normalizeRuntimeOptions({
+      waitForApps: waitForApps !== undefined ? waitForApps : prevConfig.waitForApps,
+      requireApps: requireApps !== undefined ? requireApps : prevConfig.requireApps,
+    });
 
     const normalizedEvidence = evidence && typeof evidence === 'object' ? {
       screenshot: ['always', 'only-on-failure', 'off'].includes(evidence.screenshot) ? evidence.screenshot : (prevEvidence && prevEvidence.screenshot),
@@ -286,6 +347,9 @@ router.post('/', (req, res) => {
       seleniumRemoteUrl: seleniumRemoteUrl !== undefined ? seleniumRemoteUrl : prevSeleniumRemoteUrl,
       errorImagesPath: errorImagesPath !== undefined ? errorImagesPath : prevErrorImagesPath,
       jsonDataPath: jsonDataPath !== undefined ? jsonDataPath : prevJsonDataPath,
+      runtimeApps: nextRuntimeApps,
+      waitForApps: nextRuntimeOptions.waitForApps,
+      requireApps: nextRuntimeOptions.requireApps,
       ...(finalEvidence ? { evidence: finalEvidence } : {})
     };
 
@@ -301,7 +365,7 @@ router.post('/', (req, res) => {
       reset = resetProjectData(req.profile.reportsDir, req.profile.collection);
     }
 
-    res.json({ success: true, config: updated, projectChanged, reset });
+    res.json({ success: true, config: publicConfig(updated), projectChanged, reset });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }

@@ -8,6 +8,7 @@ const requireFeature = require('./middleware/requireFeature');
 const resolveProfile = require('./middleware/resolveProfile');
 const swaggerSpec = require('./swagger');
 const agentRegistry = require('./services/agentRegistry');
+const { monitor: appRuntimeMonitor } = require('./services/appRuntimeMonitor');
 
 const app = express();
 const server = http.createServer(app);
@@ -53,6 +54,9 @@ app.use('/api', require('./routes/health'));
 
 // Todas las demás rutas de /api resuelven el perfil del request.
 app.use('/api', resolveProfile);
+
+// Readiness de aplicaciones bajo prueba: aditivo y scopeado por perfil.
+app.use('/api/runtime/apps', require('./routes/runtimeApps'));
 
 app.use('/api/config', require('./routes/config'));
 app.use('/api/tests', require('./routes/tests'));
@@ -127,9 +131,19 @@ io.on('connection', (socket) => {
 });
 
 // Programador de tests (calendarización): revisa cada minuto y dispara.
+// El monitor de apps tiene su propio intervalo y no bloquea al scheduler.
 require('./services/scheduler').start(io);
+appRuntimeMonitor.start(io);
 
 const PORT = process.env.PORT || 3001;
 server.listen(PORT, () => {
   console.log(`Backend running on http://localhost:${PORT}`);
 });
+
+function shutdown() {
+  appRuntimeMonitor.close();
+  io.close();
+  server.close(() => process.exit(0));
+}
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);

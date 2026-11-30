@@ -8,13 +8,14 @@ const { readEnv } = require('../services/envManager');
 const { getEntorno } = require('../services/profileManager');
 const { ensureGrid } = require('../services/dockerControl');
 const testControl = require('../services/testControl');
+const { monitor: appRuntimeMonitor } = require('../services/appRuntimeMonitor');
 
 function getConfig(req) {
   return JSON.parse(fs.readFileSync(req.profile.config, 'utf-8'));
 }
 
 function emptyCatalog() {
-  return { files: {}, total: 0, timestamp: null, projects: [], descriptions: {} };
+  return { files: {}, total: 0, timestamp: null, projects: [], descriptions: {}, testProjects: {} };
 }
 
 function withDescriptions(data) {
@@ -22,7 +23,11 @@ function withDescriptions(data) {
     data && data.descriptions && typeof data.descriptions === 'object'
       ? data.descriptions
       : {};
-  return { ...data, descriptions };
+  const testProjects =
+    data && data.testProjects && typeof data.testProjects === 'object'
+      ? data.testProjects
+      : {};
+  return { ...data, descriptions, testProjects };
 }
 
 function readCachedCatalog(req) {
@@ -128,10 +133,17 @@ router.get('/collect', async (req, res) => {
       result.descriptions && typeof result.descriptions === 'object'
         ? result.descriptions
         : {};
+    const collectedTestProjects =
+      result.testProjects && typeof result.testProjects === 'object'
+        ? result.testProjects
+        : {};
     const previousCatalog = readCachedCatalog(req);
     const descriptions = Object.keys(collectedDescriptions).length
       ? collectedDescriptions
       : (previousCatalog && previousCatalog.descriptions) || {};
+    const testProjects = Object.keys(collectedTestProjects).length
+      ? collectedTestProjects
+      : (previousCatalog && previousCatalog.testProjects) || {};
 
     const payload = {
       timestamp: new Date().toISOString(),
@@ -139,6 +151,7 @@ router.get('/collect', async (req, res) => {
       total: result.total || 0,
       projects: result.projects || [],
       descriptions,
+      testProjects,
       ...(result.errorFiles ? { errorFiles: result.errorFiles } : {})
     };
 
@@ -161,7 +174,7 @@ router.post('/run', async (req, res) => {
     if (isRunning(req.profile.id) || testControl.isRemoteRunning(req.profile.id)) {
       return res.status(409).json({ error: 'Execution already in progress' });
     }
-    const { testIds, profileName, envFile, useDocker, params, paramsByTest, project, grep, workers } = req.body;
+    const { testIds, profileName, envFile, useDocker, params, paramsByTest, project, grep, workers, waitForApps, requireApps, autoStart } = req.body;
     // Sin selección, se ejecutan todos los tests del proyecto validado.
     const selectedTestIds = Array.isArray(testIds) ? testIds.filter(Boolean) : [];
     const cfg = getConfig(req);
@@ -221,6 +234,30 @@ router.post('/run', async (req, res) => {
     if (workers) options.workers = workers;
     if (cfg && cfg.evidence) options.evidence = cfg.evidence;
     options.errorImagesPath = cfg && cfg.errorImagesPath ? cfg.errorImagesPath : '';
+
+    // Integración opcional: por defecto no cambia el comportamiento.
+    const runtimeWait = waitForApps === true || (waitForApps === undefined && cfg.waitForApps === true);
+    const runtimeRequire = requireApps === true || (requireApps === undefined && cfg.requireApps === true);
+    const runtimeAutoStart = autoStart === true;
+    if (runtimeWait) {
+      const ready = await appRuntimeMonitor.ensureAppsReady(req.profile.id, {
+        autoStart: runtimeAutoStart,
+        timeoutMs: Number(process.env.RUNLABQA_RUNTIME_APPS_WAIT_MS) || 30000,
+      });
+      io.to(`profile:${req.profile.id}`).emit('runtime:apps-status', ready.snapshot);
+      if (!ready.ok) {
+        const message = 'Las aplicaciones bajo prueba no están listas.';
+        if (runtimeRequire) {
+          return res.status(409).json({ error: message, runtimeApps: ready.snapshot, code: 'APPS_NOT_READY' });
+        }
+        io.to(`profile:${req.profile.id}`).emit('execution:warning', {
+          profileId: req.profile.id,
+          message,
+          kind: 'runtime-apps-not-ready',
+          snapshot: ready.snapshot,
+        });
+      }
+    }
 
     const dispatch = await testControl.run(io, req.profile, {
       profileId: req.profile.id,

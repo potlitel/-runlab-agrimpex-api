@@ -9,7 +9,8 @@ const spec = {
       'API REST del backend RunLab Agrimpex (QA Dashboard). ' +
       'Las rutas bajo `/api` (excepto `/api/health`, `/api/profile-admin` y `/api/system`) se resuelven por perfil mediante el header `X-Profile-Id`; si no se envía, se usa el perfil activo. ' +
       'Algunos módulos pueden responder 403 cuando la feature correspondiente está deshabilitada para el perfil. ' +
-      'Los eventos en tiempo real se transmiten por Socket.io (sala `profile:<id>`), fuera de este spec REST.',
+      'Los eventos en tiempo real se transmiten por Socket.io (sala `profile:<id>`), fuera de este spec REST. ' +
+      '`runtime:apps-status` publica el mismo snapshot que `GET /api/runtime/apps/status`; su payload público no incluye variables de entorno, tokens ni secretos.',
   },
   servers: [{ url: `http://localhost:${PORT}`, description: 'Servidor local' }],
   tags: [
@@ -28,6 +29,7 @@ const spec = {
     { name: 'TxtData', description: 'Datos TXT del perfil/proyecto' },
     { name: 'JsonData', description: 'Datos JSON y snapshots' },
     { name: 'Errors', description: 'Imágenes/artefactos de errores' },
+    { name: 'Runtime Apps', description: 'Readiness de aplicaciones bajo prueba (runtime), separado de proyectos Playwright' },
   ],
   components: {
     securitySchemes: {
@@ -159,6 +161,72 @@ const spec = {
         },
         additionalProperties: true,
       },
+      RuntimeApp: {
+        type: 'object',
+        required: ['id', 'name', 'healthUrl'],
+        description: 'Configuración explícita de una app bajo prueba. Nunca se infiere de projectPath.',
+        properties: {
+          id: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,64}$' },
+          name: { type: 'string' },
+          cwd: { type: 'string', description: 'Directorio verificado donde se ejecuta startCommand.' },
+          healthUrl: { type: 'string', format: 'uri', description: 'HTTP(S) exacto; scheme, host y puerto relevantes.' },
+          startCommand: { type: 'array', items: { type: 'string' }, description: 'argv sin shell.' },
+          stopCommand: { type: 'array', items: { type: 'string' }, nullable: true },
+          autoStart: { type: 'boolean', default: false },
+          healthExpected: { type: 'string', enum: ['http', '2xx', 'json'], default: 'http' },
+          startTimeoutMs: { type: 'integer', minimum: 1000, default: 60000 },
+        },
+        additionalProperties: false,
+      },
+      RuntimeAppStatus: {
+        type: 'object',
+        required: ['id', 'name', 'healthUrl', 'status', 'managed', 'source'],
+        description: 'Estado público. No incluye env, tokens, credenciales ni secretos.',
+        properties: {
+          id: { type: 'string' },
+          name: { type: 'string' },
+          healthUrl: { type: 'string' },
+          status: { type: 'string', enum: ['not-configured', 'unknown', 'starting', 'running', 'down'] },
+          checkedAt: { type: 'string', format: 'date-time' },
+          lastRunningAt: { type: 'string', format: 'date-time', nullable: true },
+          lastError: { type: 'string', description: 'Sanitizado; no contiene secretos.' },
+          managed: { type: 'boolean', description: 'true sólo si RunLab inició y posee el proceso.' },
+          pid: { type: 'integer', nullable: true },
+          source: { type: 'string', enum: ['profile', 'remote-agent', 'config-error'] },
+          autoStart: { type: 'boolean' },
+          healthExpected: { type: 'string', enum: ['http', '2xx', 'json'] },
+        },
+        additionalProperties: false,
+      },
+      RuntimeAppsSnapshot: {
+        type: 'object',
+        required: ['profileId', 'checkedAt', 'allRunning', 'allConfigured', 'apps'],
+        properties: {
+          profileId: { type: 'string' },
+          checkedAt: { type: 'string', format: 'date-time', nullable: true },
+          allRunning: { type: 'boolean' },
+          allConfigured: { type: 'boolean' },
+          apps: { type: 'array', items: { $ref: '#/components/schemas/RuntimeAppStatus' } },
+        },
+        additionalProperties: false,
+      },
+      RuntimeAppsActionResult: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          error: { type: 'string' },
+          snapshot: { $ref: '#/components/schemas/RuntimeAppsSnapshot' },
+          results: {
+            type: 'object',
+            additionalProperties: {
+              type: 'object',
+              properties: { ok: { type: 'boolean' }, reason: { type: 'string' } },
+              additionalProperties: true,
+            },
+          },
+        },
+        additionalProperties: true,
+      },
       Config: {
         type: 'object',
         properties: {
@@ -170,6 +238,9 @@ const spec = {
           seleniumRemoteUrl: { type: 'string' },
           errorImagesPath: { type: 'string' },
           jsonDataPath: { type: 'string' },
+          runtimeApps: { type: 'array', items: { $ref: '#/components/schemas/RuntimeApp' } },
+          waitForApps: { type: 'boolean', default: false },
+          requireApps: { type: 'boolean', default: false },
           evidence: { $ref: '#/components/schemas/EvidenceConfig' },
           projectFeatures: {
             type: 'object',
@@ -814,6 +885,98 @@ const spec = {
     },
     '/api/errors/image': {
       get: { tags: ['Errors'], summary: 'Obtener imagen de error', parameters: [{ $ref: '#/components/parameters/ProfileIdHeader' }, { name: 'path', in: 'query', schema: { type: 'string' } }], responses: { 200: { description: 'Imagen/binario' }, 404: { description: 'No encontrada' } } },
+    },
+
+    '/api/runtime/apps/status': {
+      get: {
+        tags: ['Runtime Apps'],
+        summary: 'Snapshot de readiness de apps bajo prueba',
+        description: 'No dispara start/stop ni ejecución Playwright. Respuesta pública sin env/tokens/secretos.',
+        parameters: [{ $ref: '#/components/parameters/ProfileIdHeader' }],
+        responses: { 200: { description: 'Snapshot', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsSnapshot' } } } } },
+      },
+    },
+    '/api/runtime/apps/check': {
+      post: {
+        tags: ['Runtime Apps'],
+        summary: 'Comprobar ahora todas las apps del perfil',
+        parameters: [{ $ref: '#/components/parameters/ProfileIdHeader' }],
+        responses: { 200: { description: 'Snapshot actualizado', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsSnapshot' } } } } },
+      },
+    },
+    '/api/runtime/apps/check/{id}': {
+      post: {
+        tags: ['Runtime Apps'],
+        summary: 'Comprobar ahora una app',
+        parameters: [
+          { $ref: '#/components/parameters/ProfileIdHeader' },
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+        ],
+        responses: {
+          200: { description: 'Snapshot actualizado', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsSnapshot' } } } },
+          400: { description: 'id inválido' },
+          404: { description: 'App no encontrada' },
+        },
+      },
+    },
+    '/api/runtime/apps/start-all': {
+      post: {
+        tags: ['Runtime Apps'],
+        summary: 'Iniciar todas las apps configuradas',
+        parameters: [{ $ref: '#/components/parameters/ProfileIdHeader' }],
+        responses: {
+          200: { description: 'Resultados por id', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsActionResult' } } } },
+          500: { description: 'Fallo parcial o total', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsActionResult' } } } },
+        },
+      },
+    },
+    '/api/runtime/apps/stop-all': {
+      post: {
+        tags: ['Runtime Apps'],
+        summary: 'Detener todas las apps gestionadas por RunLab',
+        parameters: [{ $ref: '#/components/parameters/ProfileIdHeader' }],
+        responses: {
+          200: { description: 'Resultados por id', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsActionResult' } } } },
+          500: { description: 'Fallo parcial o total', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsActionResult' } } } },
+        },
+      },
+    },
+    '/api/runtime/apps/{id}/start': {
+      post: {
+        tags: ['Runtime Apps'],
+        summary: 'Iniciar una app gestionada',
+        description: 'Sólo inicia apps configuradas; no arranca por polling. start-all/start requieren permiso según política producto.',
+        parameters: [
+          { $ref: '#/components/parameters/ProfileIdHeader' },
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+        ],
+        responses: {
+          200: { description: 'Iniciada o ya saludable', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsActionResult' } } } },
+          400: { description: 'id inválido' },
+          403: { description: 'Auto-start bloqueado en producción' },
+          404: { description: 'App no encontrada' },
+          409: { description: 'En ejecución, arranque en curso, no gestionada o remota sin visibilidad' },
+          500: { description: 'Error al iniciar', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsActionResult' } } } },
+        },
+      },
+    },
+    '/api/runtime/apps/{id}/stop': {
+      post: {
+        tags: ['Runtime Apps'],
+        summary: 'Detener una app gestionada por RunLab',
+        description: 'No detiene procesos externos; responde conflicto/no-op si managed=false.',
+        parameters: [
+          { $ref: '#/components/parameters/ProfileIdHeader' },
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+        ],
+        responses: {
+          200: { description: 'Detenida', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsActionResult' } } } },
+          400: { description: 'id inválido' },
+          404: { description: 'App no encontrada' },
+          409: { description: 'No gestionada por RunLab' },
+          500: { description: 'Error al detener', content: { 'application/json': { schema: { $ref: '#/components/schemas/RuntimeAppsActionResult' } } } },
+        },
+      },
     },
   },
 };

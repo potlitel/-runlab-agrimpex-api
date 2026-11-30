@@ -70,3 +70,70 @@ test('extractTests ignora descriptions vacías y anotaciones de otro tipo', () =
   const result = extractTests(json, '/kit');
   assert.deepEqual(result.descriptions, {});
 });
+
+test('extractTests mapea test a proyectos sin romper el id', () => {
+  const json = report({
+    title: 'VP1: abre el modal',
+    file: 'a.spec.ts',
+    tests: [
+      { projectName: 'chromium', annotations: [] },
+      { projectName: 'inbond', annotations: [] },
+    ],
+  });
+
+  const result = extractTests(json, '/kit');
+  assert.equal(result.total, 1);
+  assert.deepEqual(result.files, {
+    'a.spec.ts': ['a.spec.ts::VP1: abre el modal'],
+  });
+  assert.deepEqual(result.testProjects, {
+    'a.spec.ts::VP1: abre el modal': ['chromium', 'inbond'],
+  });
+});
+
+test('extractTests mapea cada entrada a su proyecto cuando Playwright lista por proyecto', () => {
+  const json = {
+    config: { rootDir: '/kit', projects: [{ name: 'chromium' }, { name: 'logistic' }] },
+    suites: [
+      {
+        title: 'chromium',
+        suites: [
+          {
+            title: 'a.spec.ts',
+            file: 'a.spec.ts',
+            specs: [
+              {
+                title: 'VP1: abre el modal',
+                file: 'a.spec.ts',
+                tests: [{ projectName: 'chromium', annotations: [] }],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        title: 'logistic',
+        suites: [
+          {
+            title: 'a.spec.ts',
+            file: 'a.spec.ts',
+            specs: [
+              {
+                title: 'VP1: abre el modal',
+                file: 'a.spec.ts',
+                tests: [{ projectName: 'logistic', annotations: [] }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const result = extractTests(json, '/kit');
+  assert.equal(result.total, 2);
+  assert.deepEqual(result.testProjects, {
+    'a.spec.ts::chromium › VP1: abre el modal': ['chromium'],
+    'a.spec.ts::logistic › VP1: abre el modal': ['logistic'],
+  });
+});
