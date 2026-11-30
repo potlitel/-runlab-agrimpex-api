@@ -5,6 +5,8 @@ const path = require('path');
 const os = require('os');
 const {
   runTests,
+  buildArgs,
+  deriveGrep,
   buildEvidenceEnv,
   EVIDENCE_ENV_DEFAULTS,
   collectAttachments,
@@ -14,6 +16,7 @@ const {
   publishEvidence,
   attachmentBytes,
   ATTACHMENT_BYTES,
+  EVIDENCE_MANIFEST,
 } = require('./playwrightRunner');
 
 function tempDir(prefix) {
@@ -239,6 +242,138 @@ test('un adjunto corrupto se registra como incidencia sin abortar la normalizaci
   assert.strictEqual(report.integrity.invalidImages.length, 2);
   assert.strictEqual(report.summary.integrityIssues, 2);
   assert.ok(fs.existsSync(path.join(runAssetsDir, valid.assetPath)), 'la imagen válida se persiste igualmente');
+});
+
+test('buildArgs deriva el grep de los títulos y añade el proyecto validado', () => {
+  const single = buildArgs([], ['tests/a.spec.ts::paga (VIP) [ok]?'], {}, { project: 'chromium' });
+  assert.ok(single.includes('tests/a.spec.ts'));
+  assert.ok(single.includes('--project=chromium'));
+  const singleGrep = single[single.indexOf('-g') + 1];
+  assert.strictEqual(singleGrep, 'paga \\(VIP\\) \\[ok\\]\\?');
+
+  const multiple = buildArgs(
+    [],
+    ['tests/a.spec.ts::uno', 'tests/b.spec.ts::dos.caso', 'tests/a.spec.ts::uno'],
+    {},
+    { project: 'firefox' },
+  );
+  assert.deepStrictEqual(multiple.slice(multiple.indexOf('test') + 1, multiple.indexOf('--project=firefox')), [
+    'tests/a.spec.ts',
+    'tests/b.spec.ts',
+  ]);
+  assert.strictEqual(multiple[multiple.indexOf('-g') + 1], '(?:uno|dos\\.caso)');
+
+  const all = buildArgs([], [], {}, { project: 'chromium' });
+  assert.ok(!all.includes('-g'), 'sin selección no debe filtrar por título');
+  assert.ok(all.includes('--project=chromium'));
+  const noProject = buildArgs([], [], {}, {});
+  assert.ok(!noProject.some((arg) => arg.startsWith('--project=')));
+
+  const explicit = buildArgs([], ['tests/a.spec.ts::uno'], {}, { project: 'chromium', grep: '@smoke' });
+  assert.strictEqual(explicit[explicit.indexOf('-g') + 1], '@smoke');
+
+  assert.strictEqual(deriveGrep(['tests/a.spec.ts::solo']), 'solo');
+  assert.strictEqual(deriveGrep([]), null);
+});
+
+test('la corrida registra el proyecto en execution:started y en el reporte final', async () => {
+  const events = [];
+  const fakeIo = { to: () => ({ emit(event, payload) { events.push({ event, payload }); } }), emit() {} };
+  const root = tempDir('runlab-project-');
+  const reportsDir = path.join(root, 'reports');
+  const fakeScript = path.join(root, 'fake-playwright.js');
+  fs.writeFileSync(fakeScript, `
+const fs = require('fs');
+fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify({
+  config: { rootDir: ${JSON.stringify(root)}, projects: [{ name: 'chromium' }] },
+  suites: [],
+  stats: { expected: 0 },
+}));
+`);
+
+  const result = await runTests(
+    fakeIo, 'perfil-proyecto', ['tests/a.spec.ts::uno'], root,
+    `node ${fakeScript}`, {}, {}, reportsDir, { project: 'chromium' },
+  );
+  const started = events.find((e) => e.event === 'execution:started');
+  assert.strictEqual(started.payload.project, 'chromium');
+  const stored = JSON.parse(fs.readFileSync(path.join(reportsDir, `${result.reportId}.json`), 'utf-8'));
+  assert.strictEqual(stored.project, 'chromium');
+});
+
+test('los eventos test:* incluyen el proyecto y se emiten a la sala del perfil', async () => {
+  const events = [];
+  const rooms = [];
+  const fakeIo = {
+    emit() {},
+    to(room) {
+      rooms.push(room);
+      return { emit(event, payload) { events.push({ event, payload }); } };
+    },
+  };
+  const root = tempDir('runlab-events-');
+  const reportsDir = path.join(root, 'reports');
+  const fakeScript = path.join(root, 'fake-playwright.js');
+  fs.writeFileSync(fakeScript, `
+const fs = require('fs');
+process.stdout.write('  ✓  1 [chromium] › a.spec.ts:3:5 › uno (1s)\\n');
+fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify({
+  config: { rootDir: ${JSON.stringify(root)}, projects: [{ name: 'chromium' }] },
+  suites: [{ title: 'a.spec.ts', file: 'a.spec.ts', specs: [{ title: 'uno', file: 'a.spec.ts', tests: [{
+    projectName: 'chromium', status: 'expected', results: [{ status: 'passed', duration: 10, attachments: [] }],
+  }] }] }],
+  stats: { expected: 1 },
+}));
+`);
+
+  await runTests(
+    fakeIo, 'perfil-evento', ['a.spec.ts::uno'], root,
+    `node ${fakeScript}`, {}, {}, reportsDir, { project: 'chromium' },
+  );
+
+  const testEvents = events.filter((e) => e.event.startsWith('test:'));
+  assert.ok(testEvents.some((e) => e.event === 'test:output'));
+  assert.ok(testEvents.some((e) => e.event === 'test:started'));
+  assert.ok(testEvents.some((e) => e.event === 'test:completed'));
+  for (const event of testEvents) {
+    assert.strictEqual(event.payload.project, 'chromium', `${event.event} sin proyecto`);
+  }
+  assert.ok(rooms.every((room) => room === 'profile:perfil-evento'));
+});
+
+test('la publicación de un mismo test en dos projects no se sobrescribe', () => {
+  const root = tempDir('runlab-publish-projects-');
+  const runAssetsDir = path.join(root, 'assets');
+  const folder = path.join(root, 'gallery');
+  fs.mkdirSync(path.join(runAssetsDir, 'attachments'), { recursive: true });
+  fs.writeFileSync(path.join(runAssetsDir, 'attachments/a.png'), pngBuffer());
+  fs.writeFileSync(path.join(runAssetsDir, 'attachments/b.png'), pngBuffer(320, 180));
+
+  const report = {
+    id: 'report_projects',
+    timestamp: '2026-11-30T10:00:00.000Z',
+    summary: {},
+    tests: [
+      {
+        id: 'spec::T-mismo', project: 'chromium', status: 'passed',
+        attachments: [{ name: 'a', contentType: 'image/png', assetPath: 'attachments/a.png' }],
+      },
+      {
+        id: 'spec::T-mismo', project: 'firefox', status: 'passed',
+        attachments: [{ name: 'b', contentType: 'image/png', assetPath: 'attachments/b.png' }],
+      },
+    ],
+  };
+  publishEvidence(report, runAssetsDir, root, { errorImagesPath: folder });
+
+  const files = fs.readdirSync(folder).filter((name) => name !== EVIDENCE_MANIFEST);
+  assert.strictEqual(files.length, 2);
+  assert.ok(files.some((name) => name.includes('chromium')));
+  assert.ok(files.some((name) => name.includes('firefox')));
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(folder, EVIDENCE_MANIFEST), 'utf-8'));
+  const projects = Object.values(manifest.items).map((item) => item.project).sort();
+  assert.deepStrictEqual(projects, ['chromium', 'firefox']);
 });
 
 test('buildEvidenceEnv traduce el perfil y descarta valores inválidos', () => {

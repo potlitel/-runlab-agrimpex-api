@@ -56,6 +56,26 @@ function getRunnerCmd(cfg) {
   return 'npx playwright';
 }
 
+// Alcance de la corrida: campos propios de la programación o, por compatibilidad,
+// los valores `__project`/`__grep`/`__workers` de `paramsByTest`.
+function resolveScope(schedule) {
+  const params = Object.values(schedule.paramsByTest || {}).filter(v => v && typeof v === 'object');
+  const fromParams = (key) => {
+    for (const kv of params) {
+      if (kv[key] !== undefined && kv[key] !== null && String(kv[key]).trim() !== '') {
+        return String(kv[key]).trim();
+      }
+    }
+    return null;
+  };
+  const value = (v) => (v !== undefined && v !== null && String(v).trim() !== '' ? String(v).trim() : null);
+  return {
+    project: value(schedule.project) || fromParams('__project'),
+    grep: value(schedule.grep) || fromParams('__grep'),
+    workers: value(schedule.workers) || fromParams('__workers'),
+  };
+}
+
 // Entorno del subprocess: .env base + grid + params de la programación.
 function buildEnv(cfg, schedule) {
   let env = {};
@@ -86,15 +106,13 @@ async function trigger(schedule, paths, ioOverride) {
     return { ok: false, reason: 'no-project' };
   }
   const base = (schedule.testIds || []).filter(Boolean);
-  if (!base.length) {
-    emitLog(activeIo, pid, `Programación "${schedule.name}" sin tests`, 'error');
-    return { ok: false, reason: 'no-tests' };
-  }
+  // Sin selección, se programa todo el proyecto elegido.
 
   const repeat = Math.max(1, schedule.repeat || 1);
   const testIds = Array.from({ length: repeat }, () => base).flat();
   const env = buildEnv(cfg, schedule);
   const runnerCmd = getRunnerCmd(cfg);
+  const scope = resolveScope(schedule);
 
   if (schedule.useDocker && cfg.seleniumRemoteUrl) {
     emitLog(activeIo, pid, `"${schedule.name}": levantando Selenium en Docker...`);
@@ -124,6 +142,9 @@ async function trigger(schedule, paths, ioOverride) {
     paramsByTest: schedule.paramsByTest || {},
     reportsDir: paths.reportsDir,
     options: {
+      ...(scope.project ? { project: scope.project } : {}),
+      ...(scope.grep ? { grep: scope.grep } : {}),
+      ...(scope.workers ? { workers: scope.workers } : {}),
       evidence: cfg.evidence,
       errorImagesPath: cfg.errorImagesPath || '',
     },

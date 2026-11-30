@@ -180,6 +180,33 @@ test('3.2 rechaza traversal, extensión no permitida y límites de tamaño', () 
   assert.match(res.rejected[3].reason, /absoluta/);
 });
 
+test('2.3 avisa por socket cuando el límite de tamaño descarta evidencias', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-warning-'));
+  const big = Buffer.alloc(control.FILE_SIZE_LIMIT + 1, 1).toString('base64');
+  const res = control.persistArtifacts(dir, 'agent_warning', {
+    files: [{ path: 'captura-grande.png', data: big }],
+  });
+  assert.strictEqual(res.rejected.length, 1);
+
+  const emitted = [];
+  const io = { to: (room) => ({ emit: (event, payload) => emitted.push({ room, event, payload }) }) };
+  control.emitDiscardedArtifacts(io, 'p1', res.rejected);
+
+  assert.strictEqual(emitted.length, 1);
+  assert.strictEqual(emitted[0].room, 'profile:p1');
+  assert.strictEqual(emitted[0].event, 'execution:warning');
+  assert.match(emitted[0].payload.message, /descartaron 1 archivo/);
+  assert.match(emitted[0].payload.message, /captura-grande\.png/);
+  assert.strictEqual(emitted[0].payload.profileId, 'p1');
+});
+
+test('2.3 ignora el aviso cuando no hay evidencias descartadas', () => {
+  const emitted = [];
+  const io = { to: () => ({ emit: (...args) => emitted.push(args) }) };
+  control.emitDiscardedArtifacts(io, 'p1', []);
+  control.emitDiscardedArtifacts(null, 'p1', [{ path: 'x' }]);
+  assert.strictEqual(emitted.length, 0);
+});
 test('3.2 aplica el tope de 50 MB por corrida', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-artifacts-'));
   const chunk = Buffer.alloc(9 * 1024 * 1024, 7).toString('base64');

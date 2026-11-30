@@ -217,6 +217,7 @@ const spec = {
           reportId: { type: 'string', nullable: true },
           reportTimestamp: { type: 'string', nullable: true },
           testId: { type: 'string', nullable: true },
+          project: { type: 'string', nullable: true },
           status: { type: 'string', enum: ['passed', 'failed', 'error'], nullable: true },
           evidenceSource: { type: 'string', enum: ['capture', 'failure-artifact'], nullable: true },
           captureName: { type: 'string', nullable: true },

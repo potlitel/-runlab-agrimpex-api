@@ -603,6 +603,12 @@ function isPublishableEvidence(att) {
   return /\.(png|jpe?g|gif|webp|bmp|webm|mp4|zip|md|txt)$/i.test(p);
 }
 
+function testProject(test) {
+  if (test && test.project) return String(test.project).trim();
+  const match = String((test && test.id) || '').match(/\[([^\]]+)\]\s*$/);
+  return match ? match[1].trim() : '';
+}
+
 /**
  * Publica la evidencia de tests passed/failed/error en la carpeta global.
  * Las capturas declaradas conviven con los artefactos automáticos de fallo
@@ -618,6 +624,7 @@ function publishEvidence(report, runAssetsDir, projectPath, options = {}) {
   for (const test of (report.tests || [])) {
     if (!['passed', 'failed', 'error'].includes(test.status)) continue;
     if (!Array.isArray(test.attachments)) continue;
+    const project = testProject(test);
     let idx = 0;
     for (const att of test.attachments) {
       if (!att || !att.assetPath || !isPublishableEvidence(att)) continue;
@@ -628,7 +635,13 @@ function publishEvidence(report, runAssetsDir, projectPath, options = {}) {
 
       idx++;
       const ext = path.extname(att.assetPath) || path.extname(att.path || '') || '.bin';
-      const base = sanitizeFilePart(report.id) + '__' + sanitizeFilePart(test.id, 120) + '__' + String(idx).padStart(2, '0') + ext;
+      const parts = [
+        sanitizeFilePart(report.id),
+        sanitizeFilePart(test.id, 120),
+        ...(project ? [sanitizeFilePart(project, 40)] : []),
+        String(idx).padStart(2, '0'),
+      ];
+      const base = parts.join('__') + ext;
       const dest = path.join(folder, base);
       try { fs.copyFileSync(src, dest); } catch { continue; }
 
@@ -639,6 +652,7 @@ function publishEvidence(report, runAssetsDir, projectPath, options = {}) {
         status: test.status,
         evidenceSource: att.evidenceSource || evidenceSourceFor(att),
         testId: test.id || null,
+        project: project || null,
         reportId: report.id || null,
         reportTimestamp: report.timestamp || null,
         contentType: att.contentType || null,
@@ -678,7 +692,12 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
   safeMkdir(runAssetsDir);
 
   const ids = Array.isArray(testIds) ? testIds : [];
-  emit(io, profileId, 'execution:started', { total: ids.length });
+  const usedProject = (options && options.project) || (paramsByTest && paramsByTest.__project) || null;
+  const projectPayload = usedProject ? { project: usedProject } : {};
+  emit(io, profileId, 'execution:started', {
+    total: ids.length,
+    ...projectPayload,
+  });
 
   let overrideConfigPath = null;
   const evidence = options && options.evidence;
@@ -699,7 +718,7 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
   const evidenceLog = '[playwrightRunner] Evidencia efectiva: ' +
     Object.entries(effectiveEvidenceEnv).map(([k, v]) => `${k}=${v}`).join(' ');
   console.log(evidenceLog);
-  emit(io, profileId, 'test:output', { id: ids[0] || '', line: evidenceLog + '\n' });
+  emit(io, profileId, 'test:output', { id: ids[0] || '', line: evidenceLog + '\n', ...projectPayload });
 
   const { cmd, baseArgs } = resolveCmd(playwrightCmd);
   const args = buildArgs(baseArgs, ids, paramsByTest, options, overrideConfigPath);
@@ -737,12 +756,12 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
           percentage: Math.round((Math.min(completedSeen, totalForProgress) / totalForProgress) * 100)
         });
       }
-    });
+    }, usedProject);
   });
 
   proc.stderr.on('data', (data) => {
     const text = data.toString();
-    emit(io, profileId, 'test:output', { id: ids[0] || '', line: text });
+    emit(io, profileId, 'test:output', { id: ids[0] || '', line: text, ...projectPayload });
   });
 
   await new Promise((resolveClose) => {
@@ -775,6 +794,7 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
   const report = {
     id: reportId,
     timestamp: new Date().toISOString(),
+    project: usedProject,
     summary,
     tests,
     evidenceEnv: effectiveEvidenceEnv,
@@ -813,6 +833,32 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
   return { reportId, summary, tests };
 }
 
+/** Escapa un título para usarlo como patrón literal dentro de `--grep`. */
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Extrae los títulos de los ids `archivo::título` seleccionados. */
+function titlesFromTestIds(testIds) {
+  const titles = [];
+  for (const id of (testIds || [])) {
+    const raw = String(id);
+    const separator = raw.indexOf('::');
+    if (separator === -1) continue;
+    const title = raw.slice(separator + 2).trim();
+    if (title) titles.push(title);
+  }
+  return [...new Set(titles)];
+}
+
+/** Deriva un `--grep` alternado y escapado cuando no hay uno explícito. */
+function deriveGrep(testIds) {
+  const titles = titlesFromTestIds(testIds);
+  if (!titles.length) return null;
+  if (titles.length === 1) return escapeRegExp(titles[0]);
+  return `(?:${titles.map(escapeRegExp).join('|')})`;
+}
+
 function buildArgs(baseArgs, testIds, paramsByTest, options = {}, overrideConfigPath = null) {
   const args = [...baseArgs, 'test'];
 
@@ -831,7 +877,8 @@ function buildArgs(baseArgs, testIds, paramsByTest, options = {}, overrideConfig
   args.push(...uniqTargets);
 
   const project = options.project || (paramsByTest && paramsByTest.__project) || null;
-  const grep = options.grep || (paramsByTest && paramsByTest.__grep) || null;
+  const explicitGrep = options.grep || (paramsByTest && paramsByTest.__grep) || null;
+  const grep = explicitGrep || deriveGrep(testIds);
   const workers = options.workers || (paramsByTest && paramsByTest.__workers) || null;
 
   if (project) args.push(`--project=${project}`);
@@ -843,12 +890,13 @@ function buildArgs(baseArgs, testIds, paramsByTest, options = {}, overrideConfig
   return args;
 }
 
-function handleLine(io, profileId, line, ids, onCompleted) {
+function handleLine(io, profileId, line, ids, onCompleted, project = null) {
   const text = String(line || '');
   if (!text.trim()) return;
+  const projectPayload = project ? { project } : {};
 
   // Emitir salida cruda para visibilidad
-  emit(io, profileId, 'test:output', { id: ids[0] || '', line: text });
+  emit(io, profileId, 'test:output', { id: ids[0] || '', line: text, ...projectPayload });
 
   // Heurística: líneas de resultado del reporter line/list suelen contener ✓, ✘, x, ok, passed/failed/skipped
   // Ejemplos: "  ✓  1 [chromium] › file.spec.ts:3:5 › title (1s)" o con símbolos unicode.
@@ -858,8 +906,8 @@ function handleLine(io, profileId, line, ids, onCompleted) {
     const approxId = extractIdFromLine(text, ids);
     const status = /(\u2718|✘|×|failed)/i.test(text) ? 'failed' : (/skipped|\u23ED/i.test(text) ? 'skipped' : 'passed');
     // Emitir started+completed mínimos para alimentar UI en vivo (si no hay JSON streaming fino)
-    emit(io, profileId, 'test:started', { id: approxId, index: 0, total: ids.length });
-    emit(io, profileId, 'test:completed', { id: approxId, status, duration: 0, output: text, errorMsg: status === 'failed' ? text.trim() : '', attachments: [] });
+    emit(io, profileId, 'test:started', { id: approxId, index: 0, total: ids.length, ...projectPayload });
+    emit(io, profileId, 'test:completed', { id: approxId, status, duration: 0, output: text, errorMsg: status === 'failed' ? text.trim() : '', attachments: [], ...projectPayload });
     onCompleted();
   }
 }
@@ -880,6 +928,8 @@ module.exports = {
   runTests,
   abortExecution,
   isRunning,
+  buildArgs,
+  deriveGrep,
   buildEvidenceEnv,
   EVIDENCE_ENV_DEFAULTS,
   collectAttachments,

@@ -151,6 +151,7 @@ async function execute(op, profile, args, socket, requestId) {
         files: result.files || {},
         total: result.total || 0,
         projects: result.projects || [],
+        descriptions: result.descriptions || {},
         ...(result.errorFiles ? { errorFiles: result.errorFiles } : {}),
       };
     }

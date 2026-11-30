@@ -13,6 +13,19 @@ function sanitize(body, existing = {}) {
   if (body.testIds !== undefined) s.testIds = Array.isArray(body.testIds) ? body.testIds.filter(Boolean) : [];
   if (body.repeat !== undefined) s.repeat = Math.max(1, Number(body.repeat) || 1);
   if (body.useDocker !== undefined) s.useDocker = !!body.useDocker;
+  if (body.project !== undefined) {
+    const project = String(body.project).trim();
+    if (project) s.project = project; else delete s.project;
+  }
+  if (body.grep !== undefined) {
+    const grep = String(body.grep).trim();
+    if (grep) s.grep = grep; else delete s.grep;
+  }
+  if (body.workers !== undefined) {
+    const workers = Number(body.workers);
+    if (Number.isFinite(workers) && workers > 0) s.workers = Math.floor(workers);
+    else delete s.workers;
+  }
   if (body.params !== undefined && body.params && typeof body.params === 'object') {
     s.params = Object.fromEntries(
       Object.entries(body.params).filter(([k, v]) => k && String(v).trim() !== '').map(([k, v]) => [k, String(v)])

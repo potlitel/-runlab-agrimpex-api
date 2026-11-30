@@ -165,6 +165,20 @@ function validateArtifactPath(rel) {
   return null;
 }
 
+/** Avisa a la sala del perfil cuando el límite de tamaño descarta evidencias. */
+function emitDiscardedArtifacts(io, profileId, discarded) {
+  const items = Array.isArray(discarded) ? discarded.filter(Boolean) : [];
+  if (!io || !items.length) return;
+  const names = items.map((item) => String(item.path || '')).filter(Boolean).slice(0, 3);
+  const detail = names.length ? ` (${names.join(', ')}${items.length > names.length ? '…' : ''})` : '';
+  const message = `Se descartaron ${items.length} archivo(s) de evidencia por el límite de tamaño${detail}.`;
+  io.to(`profile:${profileId}`).emit('execution:warning', {
+    message,
+    discarded: items,
+    profileId,
+  });
+}
+
 // ── Operaciones ─────────────────────────────────────────────────────
 
 async function collect(profile, runnerCmd = 'npx playwright') {
@@ -225,6 +239,11 @@ async function run(io, profile, context) {
     onResult: (data) => {
       const manifest = data && data.manifest;
       const artifacts = manifest ? persistArtifacts(reportsDir, runId, manifest) : null;
+      const discarded = [
+        ...((manifest && Array.isArray(manifest.skipped)) ? manifest.skipped : []),
+        ...((artifacts && Array.isArray(artifacts.rejected)) ? artifacts.rejected : []),
+      ];
+      emitDiscardedArtifacts(io, profileId, discarded);
       finishRemoteRun(profileId, dispatched.requestId, 'completed', { artifacts });
     },
     onFailure: (error) => {
@@ -269,6 +288,7 @@ module.exports = {
   clearRemoteRuns,
   persistArtifacts,
   validateArtifactPath,
+  emitDiscardedArtifacts,
   FILE_SIZE_LIMIT,
   RUN_SIZE_LIMIT,
 };

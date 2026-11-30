@@ -28,10 +28,17 @@ after(() => {
   delete process.env.RUNLABQA_DOCKER_TRANSPORT;
 });
 
-function server(config) {
+function server(config, projects = ['chromium', 'firefox']) {
+  clearCached('p1');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tests-route-'));
   const configPath = path.join(dir, 'config.json');
   fs.writeFileSync(configPath, JSON.stringify(config));
+  const dataDir = path.join(dir, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dataDir, 'last-collection.json'),
+    JSON.stringify({ files: {}, total: 0, projects })
+  );
   const app = express();
   app.use(express.json());
   app.set('io', { to: () => ({ emit: () => {} }) });
@@ -40,7 +47,7 @@ function server(config) {
       id: 'p1',
       config: configPath,
       reportsDir: path.join(dir, 'reports'),
-      dataDir: path.join(dir, 'data'),
+      dataDir,
       collection: path.join(dir, 'data', 'last-collection.json'),
       entornos: [],
     };
@@ -94,6 +101,55 @@ test('1.2 /tests/run responde 409 cuando hay corrida remota en curso', async () 
   srv.close();
 });
 
+test('1.1 /tests/run rechaza sin proyecto y lista los disponibles', async () => {
+  testControl.isRemoteRunning = () => false;
+  let dispatched = 0;
+  testControl.run = async () => { dispatched += 1; return { mode: 'local', started: true }; };
+  const srv = server({ projectPath: '/kit' });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const res = await req(srv, 'POST', '/api/tests/run', { testIds: ['a.spec.ts::test'] });
+  assert.equal(res.status, 400);
+  assert.match(res.body.error, /Proyecto requerido/);
+  assert.match(res.body.error, /chromium/);
+  assert.match(res.body.error, /firefox/);
+  assert.deepEqual(res.body.projects, ['chromium', 'firefox']);
+  assert.equal(dispatched, 0);
+  srv.close();
+});
+
+test('1.1 /tests/run rechaza un proyecto inexistente sin despachar', async () => {
+  testControl.isRemoteRunning = () => false;
+  let dispatched = 0;
+  testControl.run = async () => { dispatched += 1; return { mode: 'local', started: true }; };
+  const srv = server({ projectPath: '/kit' });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const res = await req(srv, 'POST', '/api/tests/run', {
+    testIds: ['a.spec.ts::test'],
+    project: 'webkit',
+  });
+  assert.equal(res.status, 400);
+  assert.match(res.body.error, /"webkit"/);
+  assert.match(res.body.error, /chromium/);
+  assert.equal(dispatched, 0);
+  srv.close();
+});
+
+test('1.1 /tests/run pide actualizar el catálogo cuando no hay proyectos', async () => {
+  testControl.isRemoteRunning = () => false;
+  let dispatched = 0;
+  testControl.run = async () => { dispatched += 1; return { mode: 'local', started: true }; };
+  const srv = server({ projectPath: '/kit' }, []);
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const res = await req(srv, 'POST', '/api/tests/run', {
+    testIds: ['a.spec.ts::test'],
+    project: 'chromium',
+  });
+  assert.equal(res.status, 400);
+  assert.match(res.body.error, /catálogo/i);
+  assert.equal(dispatched, 0);
+  srv.close();
+});
+
 test('3.1 /tests/run despacha al agente del workstationId', async () => {
   testControl.isRemoteRunning = () => false;
   const dispatched = [];
@@ -126,7 +182,7 @@ test('3.1 perfil sin workstationId sigue usando la ruta local', async () => {
   };
   const srv = server({ projectPath: '/kit' });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const res = await req(srv, 'POST', '/api/tests/run', { testIds: ['a.spec.ts::test'] });
+  const res = await req(srv, 'POST', '/api/tests/run', { testIds: ['a.spec.ts::test'], project: 'chromium' });
   assert.equal(res.status, 200);
   assert.equal(res.body.transport, 'local');
   assert.equal(dispatched.length, 1);
@@ -143,7 +199,7 @@ test('3.1 agente no registrado rechaza collect y run con 503', async () => {
   const c = await req(srv, 'GET', '/api/tests/collect');
   assert.equal(c.status, 503);
   assert.equal(c.body.workstationId, 'ws-x');
-  const r = await req(srv, 'POST', '/api/tests/run', { testIds: ['a.spec.ts::test'] });
+  const r = await req(srv, 'POST', '/api/tests/run', { testIds: ['a.spec.ts::test'], project: 'chromium' });
   assert.equal(r.status, 503);
   srv.close();
 });
@@ -160,6 +216,31 @@ test('3.1 /tests/abort enruta la corrida remota a testControl', async () => {
   assert.equal(res.status, 200);
   assert.equal(res.body.remote, true);
   assert.equal(calls[0].context.profileId, 'p1');
+  srv.close();
+});
+
+test('3.1 /collect conserva las descripciones cuando la recolección no las devuelve', async () => {
+  testControl.isRemoteRunning = () => false;
+  testControl.collect = async () => ({
+    files: { 'a.spec.ts': ['a.spec.ts::uno'] },
+    total: 1,
+    projects: ['chromium'],
+    descriptions: { 'a.spec.ts::uno': 'Describe: Uno. Prepara: NA. Verifica: OK.' },
+  });
+  const srv = server({ projectPath: '/kit' });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  await req(srv, 'GET', '/api/tests/collect');
+
+  testControl.collect = async () => ({
+    files: { 'a.spec.ts': ['a.spec.ts::uno'] },
+    total: 1,
+    projects: ['chromium'],
+    descriptions: {},
+  });
+  const refreshed = await req(srv, 'GET', '/api/tests/collect');
+  assert.deepEqual(refreshed.body.descriptions, {
+    'a.spec.ts::uno': 'Describe: Uno. Prepara: NA. Verifica: OK.',
+  });
   srv.close();
 });
 

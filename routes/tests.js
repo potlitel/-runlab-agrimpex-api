@@ -25,6 +25,45 @@ function withDescriptions(data) {
   return { ...data, descriptions };
 }
 
+function readCachedCatalog(req) {
+  const memory = getCached(req.profile.id);
+  if (memory) return memory;
+  if (req.profile.collection && fs.existsSync(req.profile.collection)) {
+    try {
+      return JSON.parse(fs.readFileSync(req.profile.collection, 'utf-8'));
+    } catch {}
+  }
+  return null;
+}
+
+function readCatalogProjects(req) {
+  const data = readCachedCatalog(req);
+  if (!data) return [];
+  const projects = Array.isArray(data.projects) ? data.projects : [];
+  return [...new Set(projects.map((p) => String(p || '').trim()).filter(Boolean))];
+}
+
+function validateProject(req, project) {
+  const projects = readCatalogProjects(req);
+  if (!projects.length) {
+    return { error: 'El catálogo no tiene proyectos. Actualiza el catálogo antes de ejecutar.' };
+  }
+  const received = String(project || '').trim();
+  if (!received) {
+    return {
+      error: `Proyecto requerido. Proyectos disponibles: ${projects.join(', ')}.`,
+      projects,
+    };
+  }
+  if (!projects.includes(received)) {
+    return {
+      error: `Proyecto "${received}" no válido. Proyectos disponibles: ${projects.join(', ')}.`,
+      projects,
+    };
+  }
+  return { project: received };
+}
+
 function getRunnerCmd(cfg) {
   // playwrightCmd preferido; pytestCmd deprecado (lectura tolerante)
   if (cfg && cfg.playwrightCmd) return cfg.playwrightCmd;
@@ -85,12 +124,21 @@ router.get('/collect', async (req, res) => {
       throw e;
     }
 
+    const collectedDescriptions =
+      result.descriptions && typeof result.descriptions === 'object'
+        ? result.descriptions
+        : {};
+    const previousCatalog = readCachedCatalog(req);
+    const descriptions = Object.keys(collectedDescriptions).length
+      ? collectedDescriptions
+      : (previousCatalog && previousCatalog.descriptions) || {};
+
     const payload = {
       timestamp: new Date().toISOString(),
       files: result.files,
       total: result.total || 0,
       projects: result.projects || [],
-      descriptions: result.descriptions || {},
+      descriptions,
       ...(result.errorFiles ? { errorFiles: result.errorFiles } : {})
     };
 
@@ -114,11 +162,20 @@ router.post('/run', async (req, res) => {
       return res.status(409).json({ error: 'Execution already in progress' });
     }
     const { testIds, profileName, envFile, useDocker, params, paramsByTest, project, grep, workers } = req.body;
-    if (!testIds || !testIds.length) return res.status(400).json({ error: 'No tests selected' });
+    // Sin selección, se ejecutan todos los tests del proyecto validado.
+    const selectedTestIds = Array.isArray(testIds) ? testIds.filter(Boolean) : [];
     const cfg = getConfig(req);
     const { projectPath, seleniumRemoteUrl, envPath } = cfg;
     const runnerCmd = getRunnerCmd(cfg);
     if (!projectPath) return res.status(400).json({ error: 'Project path not configured' });
+
+    const projectCheck = validateProject(req, project);
+    if (projectCheck.error) {
+      return res.status(400).json({
+        error: projectCheck.error,
+        ...(projectCheck.projects ? { projects: projectCheck.projects } : {}),
+      });
+    }
 
     let envVars = resolveEnvVars(req, profileName, envFile, projectPath);
     if (Object.keys(envVars).length === 0 && envPath && fs.existsSync(envPath)) {
@@ -159,7 +216,7 @@ router.post('/run', async (req, res) => {
     }
 
     const options = {};
-    if (project) options.project = project;
+    options.project = projectCheck.project;
     if (grep) options.grep = grep;
     if (workers) options.workers = workers;
     if (cfg && cfg.evidence) options.evidence = cfg.evidence;
@@ -167,7 +224,7 @@ router.post('/run', async (req, res) => {
 
     const dispatch = await testControl.run(io, req.profile, {
       profileId: req.profile.id,
-      testIds,
+      testIds: selectedTestIds,
       projectPath,
       runnerCmd,
       envVars,
@@ -177,7 +234,7 @@ router.post('/run', async (req, res) => {
     });
     res.json({
       success: true,
-      message: `Starting ${testIds.length} tests`,
+      message: `Starting ${selectedTestIds.length} tests`,
       transport: dispatch.mode,
       ...(dispatch.requestId ? { requestId: dispatch.requestId, runId: dispatch.runId, workstationId: dispatch.agentId } : {}),
     });

@@ -45,19 +45,38 @@ function safeStat(filePath) {
 }
 
 function readReportFiles(reportsDir) {
+  const files = [];
   try {
-    if (!fs.existsSync(reportsDir)) return [];
-    return fs.readdirSync(reportsDir)
-      .filter(f => f.endsWith('.json'))
-      .map(f => {
+    if (fs.existsSync(reportsDir)) {
+      for (const f of fs.readdirSync(reportsDir)) {
+        if (!f.endsWith('.json')) continue;
         const full = path.join(reportsDir, f);
         const st = safeStat(full);
-        return { file: f, full, mtime: st ? st.mtimeMs : 0 };
-      })
-      .sort((a, b) => b.mtime - a.mtime);
-  } catch {
-    return [];
-  }
+        if (st && st.isFile()) files.push({ file: f, full, mtime: st.mtimeMs });
+      }
+    }
+  } catch { /* sin reportes locales */ }
+
+  // Corridas del agente: `reports/agent/<runId>/<runId>.json` y sus assets.
+  const agentRoot = path.join(reportsDir, 'agent');
+  try {
+    if (fs.existsSync(agentRoot)) {
+      for (const entry of fs.readdirSync(agentRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const runDir = path.join(agentRoot, entry.name);
+        let names = [];
+        try { names = fs.readdirSync(runDir); } catch { continue; }
+        for (const f of names) {
+          if (!f.endsWith('.json')) continue;
+          const full = path.join(runDir, f);
+          const st = safeStat(full);
+          if (st && st.isFile()) files.push({ file: f, full, mtime: st.mtimeMs });
+        }
+      }
+    }
+  } catch { /* sin corridas de agente */ }
+
+  return files.sort((a, b) => b.mtime - a.mtime);
 }
 
 function collectFolderItems(req, folder) {
@@ -89,6 +108,7 @@ function collectFolderItems(req, folder) {
       reportId: meta.reportId || null,
       reportTimestamp: meta.reportTimestamp || null,
       testId: meta.testId || null,
+      project: meta.project || null,
       status: meta.status || null,
       evidenceSource: meta.evidenceSource || null,
       captureName: meta.name || null,
@@ -113,6 +133,9 @@ function collectReportItems(req) {
     let report;
     try { report = JSON.parse(fs.readFileSync(rf.full, 'utf-8')); } catch { continue; }
     const reportId = report.id || rf.file.replace(/\.json$/, '');
+    // Los reportes locales viven en `reportsDir`; los del agente, en
+    // `reportsDir/agent/<runId>`. Sus assets cuelgan del mismo directorio.
+    const reportDir = path.dirname(rf.full);
     const reportTimestamp = report.timestamp || null;
     const reportTsMs = reportTimestamp ? new Date(reportTimestamp).getTime() : rf.mtime;
 
@@ -128,7 +151,7 @@ function collectReportItems(req) {
         const key = `${reportId}:${assetPath}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const abs = path.join(reportsDir, reportId, 'assets', assetPath);
+        const abs = path.join(reportDir, reportId, 'assets', assetPath);
         const st = safeStat(abs);
         const base = path.basename(assetPath);
         const kind = evidenceKind(assetPath, att.contentType || att.name || '');
@@ -145,6 +168,7 @@ function collectReportItems(req) {
           reportId,
           reportTimestamp,
           testId: test.id || null,
+          project: test.project || null,
           status: test.status,
           evidenceSource: att.evidenceSource || (kind === 'image' ? 'capture' : 'failure-artifact'),
           captureName: att.name || null,
@@ -159,7 +183,7 @@ function collectReportItems(req) {
     }
 
     // 2) error-context.md en assets/test-results (aunque no esté en adjuntos)
-    const testResultsDir = path.join(reportsDir, reportId, 'assets', 'test-results');
+    const testResultsDir = path.join(reportDir, reportId, 'assets', 'test-results');
     const stack = [testResultsDir];
     while (stack.length) {
       const dir = stack.pop();
@@ -170,7 +194,7 @@ function collectReportItems(req) {
         if (ent.isDirectory()) { stack.push(full); continue; }
         if (!ent.isFile()) continue;
         if (ent.name.toLowerCase() !== 'error-context.md') continue;
-        const rel = path.relative(path.join(reportsDir, reportId, 'assets'), full).replace(/\\/g, '/');
+        const rel = path.relative(path.join(reportDir, reportId, 'assets'), full).replace(/\\/g, '/');
         const key = `${reportId}:${rel}`;
         if (seen.has(key)) continue;
         seen.add(key);

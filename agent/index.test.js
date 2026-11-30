@@ -51,7 +51,12 @@ test('2.1 collect reutiliza el collector con projectPath y comando recibidos', a
   const seen = [];
   collector.collectTests = async (projectPath, cmd) => {
     seen.push({ projectPath, cmd });
-    return { files: { 'a.spec.ts': ['a.spec.ts::works'] }, total: 1, projects: ['chromium'] };
+    return {
+      files: { 'a.spec.ts': ['a.spec.ts::works'] },
+      total: 1,
+      projects: ['chromium'],
+      descriptions: { 'a.spec.ts::works': 'Describe: works. Prepara: NA. Verifica: OK.' },
+    };
   };
   const data = await agent.execute('collect', { id: 'p1' }, {
     projectPath: path.join(dir, 'kit'),
@@ -62,6 +67,9 @@ test('2.1 collect reutiliza el collector con projectPath y comando recibidos', a
   assert.deepEqual(data.files, { 'a.spec.ts': ['a.spec.ts::works'] });
   assert.equal(data.total, 1);
   assert.deepEqual(data.projects, ['chromium']);
+  assert.deepEqual(data.descriptions, {
+    'a.spec.ts::works': 'Describe: works. Prepara: NA. Verifica: OK.',
+  });
 });
 
 test('2.1 falta de Playwright produce error explícito', async () => {

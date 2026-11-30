@@ -68,6 +68,54 @@ test('3.3 la corrida programada despacha al agente del workstationId', async () 
   assert.equal(dispatches[0].context.projectPath, '/kit');
 });
 
+test('3.3 la programación propaga project, grep y workers al runner', async () => {
+  const dispatches = [];
+  testControl.isRemoteRunning = () => false;
+  testControl.run = async (activeIo, profile, context) => {
+    dispatches.push(context);
+    return { mode: 'local', started: true };
+  };
+
+  const paths = pathsFor({ projectPath: '/kit' });
+  const result = await scheduler.trigger({
+    id: 's3',
+    name: 'Con alcance',
+    testIds: ['a.spec.ts::test'],
+    project: 'firefox',
+    grep: 'checkout',
+    workers: 2,
+  }, paths, io);
+
+  assert.equal(result.ok, true);
+  assert.equal(dispatches[0].options.project, 'firefox');
+  assert.equal(dispatches[0].options.grep, 'checkout');
+  assert.equal(dispatches[0].options.workers, '2');
+});
+
+test('3.3 reutiliza __project, __grep y __workers de paramsByTest', async () => {
+  const dispatches = [];
+  testControl.isRemoteRunning = () => false;
+  testControl.run = async (activeIo, profile, context) => {
+    dispatches.push(context);
+    return { mode: 'local', started: true };
+  };
+
+  const paths = pathsFor({ projectPath: '/kit' });
+  const result = await scheduler.trigger({
+    id: 's4',
+    name: 'Alcance legado',
+    testIds: ['a.spec.ts::test'],
+    paramsByTest: {
+      'a.spec.ts::test': { __project: 'webkit', __grep: 'pago', __workers: '3' },
+    },
+  }, paths, io);
+
+  assert.equal(result.ok, true);
+  assert.equal(dispatches[0].options.project, 'webkit');
+  assert.equal(dispatches[0].options.grep, 'pago');
+  assert.equal(dispatches[0].options.workers, '3');
+});
+
 test('3.3 un fallo del grid impide despachar la suite', async () => {
   dockerControl.ensureGrid = async () => { throw new Error('grid caído'); };
   testControl.run = async () => { throw new Error('no debería despacharse'); };
