@@ -1,8 +1,10 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+const os = require('os');
 const path = require('path');
 const { checkApp } = require('./appRuntimeHealth');
 
@@ -92,20 +94,41 @@ test('connection refused y timeout terminan en down sin quedar pendientes', asyn
 
 test('HTTPS local autofirmado se acepta sólo en la request', async () => {
   const originalTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-  const server = https.createServer({
-    key: fs.readFileSync(path.join(__dirname, '..', 'test', 'fixtures', 'local-key.pem')),
-    cert: fs.readFileSync(path.join(__dirname, '..', 'test', 'fixtures', 'local-cert.pem')),
-  }, (_req, res) => {
-    res.writeHead(200);
-    res.end('ok');
-  });
-  const port = await serve(server);
+  const tlsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'runlab-app-health-tls-'));
+  const keyPath = path.join(tlsDir, 'local-key.pem');
+  const certPath = path.join(tlsDir, 'local-cert.pem');
+  let server = null;
   try {
+    execFileSync('openssl', [
+      'req',
+      '-x509',
+      '-newkey', 'rsa:2048',
+      '-nodes',
+      '-keyout', keyPath,
+      '-out', certPath,
+      '-days', '1',
+      '-subj', '/CN=localhost',
+    ], { stdio: 'ignore' });
+
+    server = https.createServer({
+      key: fs.readFileSync(keyPath),
+      cert: fs.readFileSync(certPath),
+    }, (_req, res) => {
+      res.writeHead(200);
+      res.end('ok');
+    });
+    const port = await serve(server);
     const result = await checkApp({ healthUrl: `https://localhost:${port}`, healthExpected: '2xx' });
     assert.strictEqual(result.status, 'running');
     assert.strictEqual(process.env.NODE_TLS_REJECT_UNAUTHORIZED, originalTls);
   } finally {
-    await close(server);
+    if (server) {
+      server.closeAllConnections?.();
+      if (server.listening) await close(server);
+    }
+    fs.rmSync(tlsDir, { recursive: true, force: true });
+    if (originalTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = originalTls;
   }
 });
 
