@@ -678,7 +678,7 @@ Orquesta corridas Playwright y emite progreso en vivo.
 
 ### 10) Automatización y sistema
 - **Automatización (`routes/automation.js`, `services/automationInstaller.js`):** clonado/actualización de repo de pruebas, preparación de entorno/deps e instalación (flujos heredados; tolerantes a `playwrightCmd`/`pytestCmd`).
-- **Sistema (`routes/system.js`, `services/selfUpdate.js`):** consulta/actualización del propio dashboard (protegido por `UPDATE_TOKEN`).
+- **Sistema (`routes/system.js`, `services/selfUpdate.js`):** consulta/actualización del propio dashboard (protegido por `UPDATE_TOKEN`). Los eventos `system:update` se anexan a `logs/system-update.jsonl` bajo `RUNLABQA_DATA_DIR` mediante `services/systemUpdateLog.js`; la bitácora conserva hasta 500 eventos, rota los más antiguos y se puede consultar con `GET /system/update-log` o limpiar con `DELETE /system/update-log` + token.
 
 ---
 
@@ -991,6 +991,7 @@ Ninguno exige `X-Profile-Id`. En `/health` una cabecera de perfil, aunque sea in
 |---|---|---|
 | GET/POST/PATCH/DELETE | `/profile-admin...` | Gestión de perfiles (listar, crear, renombrar, activar, duplicar, borrar) |
 | GET/POST | `/system/...` | Estado/actualización del dashboard |
+| GET/DELETE | `/system/update-log` | Bitácora persistida de eventos (`DELETE` exige `x-update-token`) |
 
 ### Configuración y features
 | Método | Ruta | Descripción |
@@ -1057,7 +1058,7 @@ Ninguno exige `X-Profile-Id`. En `/health` una cabecera de perfil, aunque sea in
 | `schedule:run` / `schedule:log` | scheduler | Disparos y logs de programaciones |
 | `docker:*` | docker | Estado/logs de contenedores |
 | `automation:*` / `env:*` | automation/env | Progreso de instalación/preparación de entorno |
-| `system:update` | system | Progreso de auto-actualización |
+| `system:update` | system | Progreso de auto-actualización (`id`, `message`, `type`, `at`) |
 
 > Los payloads incluyen `profileId` cuando aplica. El contrato de eventos de ejecución se mantiene compatible con el frontend de referencia.
 
@@ -1077,6 +1078,8 @@ La API **no utiliza base de datos SQL ni NoSQL**. Toda la persistencia es **file
 
 ```text
 <RUNLABQA_DATA_DIR>/
+├── logs/
+│   └── system-update.jsonl                # Bitácora de eventos system:update (máx. 500)
 └── profiles/
     ├── index.json                         # Índice global: perfil activo + listado de perfiles
     └── <profileId>/                       # Workspace aislado por perfil
@@ -1100,6 +1103,7 @@ La API **no utiliza base de datos SQL ni NoSQL**. Toda la persistencia es **file
 | Ruta / dato | Contenido | Quién lo gestiona / lo usa |
 |---|---|---|
 | `profiles/index.json` | `{ activeProfileId, profiles[] }` con metadatos de perfiles (`id`, `name`, `createdAt`, `avatar: { style, seed }`, etc.). Aquí vive el avatar; no hay ficheros de imagen | `services/profileManager.js`, rutas `/api/profile-admin` |
+| `logs/system-update.jsonl` | Bitácora append-only de eventos `system:update` (`id`, `at`, `message`, `type`). Conserva los últimos 500 eventos; los mensajes largos se truncan y las líneas corruptas se ignoran al leer | `services/systemUpdateLog.js`, `routes/system.js`; `GET/DELETE /api/system/update-log` |
 | `profiles/<id>/config.json` | Configuración del perfil: `projectPath`, `envPath`, `playwrightCmd` (preferido), `pytestCmd` (legacy/deprecado), `seleniumRemoteUrl`, rutas de datos/evidencias | `/api/config`, `services/profileManager.js` |
 | `profiles/<id>/automation-config.json` | Configuración de automatización: `repoUrl`, `installPath` | `/api/automation`, `services/profileManager.js` |
 | `profiles/<id>/features.json` | Flags de módulos (`variables`, `reports`, `txtData`, `jsonData`, `errorImages`, `docker`, `schedules`) | `/api/features`, `middleware/requireFeature.js` |
@@ -1162,7 +1166,7 @@ npm run dev
 
 - **Sin autenticación** y **CORS abierto**.
 - Ejecuta procesos/comandos del sistema (Playwright, Docker, automatización, lectura/escritura de archivos del proyecto).
-- `UPDATE_TOKEN` solo protege el endpoint de actualización del sistema (y no sustituye autenticación general).
+- `UPDATE_TOKEN` solo protege el endpoint de actualización del sistema y la limpieza de su bitácora (y no sustituye autenticación general).
 - No exponer a internet sin un proxy con autenticación, VPN u otros controles.
 
 ---

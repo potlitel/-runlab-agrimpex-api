@@ -555,6 +555,45 @@ const spec = {
         responses: { 200: { description: 'Resultado de actualización' }, 401: { description: 'No autorizado (token)' } },
       },
     },
+    '/api/system/update-log': {
+      get: {
+        tags: ['System'],
+        summary: 'Consultar la bitácora persistida de eventos del sistema',
+        security: [],
+        parameters: [
+          {
+            name: 'limit',
+            in: 'query',
+            required: false,
+            schema: { type: 'integer', minimum: 1, maximum: 500, default: 200 },
+            description: 'Cantidad de eventos más recientes a devolver (1–500).',
+          },
+        ],
+        responses: {
+          200: { description: 'Entradas de la bitácora, total y disponibilidad' },
+          500: { description: 'No se pudo leer la bitácora' },
+        },
+      },
+      delete: {
+        tags: ['System'],
+        summary: 'Limpiar la bitácora persistida de eventos del sistema',
+        security: [],
+        parameters: [
+          {
+            name: 'x-update-token',
+            in: 'header',
+            required: true,
+            schema: { type: 'string' },
+            description: 'Debe coincidir con UPDATE_TOKEN.',
+          },
+        ],
+        responses: {
+          200: { description: 'Bitácora eliminada ({ success, cleared })' },
+          401: { description: 'Token inválido' },
+          503: { description: 'Función deshabilitada (falta UPDATE_TOKEN)' },
+        },
+      },
+    },
 
     '/api/config': {
       get: {

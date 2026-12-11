@@ -40,6 +40,95 @@ function isRepo(dir) {
   catch { return false; }
 }
 
+const DEPLOYMENT_MODES = new Set(['auto', 'git', 'image']);
+const DOCKER_UPDATE_COMMAND = 'docker compose up -d --build';
+
+function normalizeMode(value) {
+  const mode = String(value || 'auto').trim().toLowerCase();
+  return DEPLOYMENT_MODES.has(mode) ? mode : 'auto';
+}
+
+function isTruthy(value) {
+  return String(value || '').trim().toLowerCase() === 'true';
+}
+
+function describeDeployment(repos) {
+  return repos.map((repo) => ({
+    key: repo.key,
+    label: repo.label,
+    dir: repo.dir,
+    git: isRepo(repo.dir),
+  }));
+}
+
+// Decide cómo está desplegado el dashboard y si puede actualizarse a sí mismo.
+//
+// Es una función pura para poder probar la matriz completa sin depender de un
+// checkout real. `detectDeployment` solo recolecta el entorno y los repos.
+//
+// Matriz:
+//   git + development                       -> habilitada (con UPDATE_TOKEN)
+//   git + production                        -> deshabilitada salvo opt-in explícito
+//   image (sin .git)                        -> deshabilitada; se reconstruye
+//   mixed (un repo git y otro no)           -> deshabilitada; se informa cuál falta
+function resolveDeployment({ repos, environment, forced = 'auto', allowSelfUpdate = false }) {
+  const normalizedForced = normalizeMode(forced);
+  const gitRepos = repos.filter((repo) => repo.git);
+  const missing = repos.filter((repo) => !repo.git);
+
+  let mode;
+  if (normalizedForced !== 'auto') {
+    mode = normalizedForced;
+  } else if (repos.length > 0 && gitRepos.length === repos.length) {
+    mode = 'git';
+  } else if (gitRepos.length === 0) {
+    mode = 'image';
+  } else {
+    mode = 'mixed';
+  }
+
+  let canUpdate = true;
+  let reason;
+  let updateCommand;
+
+  if (mode === 'image') {
+    canUpdate = false;
+    updateCommand = DOCKER_UPDATE_COMMAND;
+    reason = 'El dashboard corre desde una imagen Docker sin checkouts git. Para actualizarlo, reconstruye las imágenes.';
+  } else if (mode === 'mixed') {
+    canUpdate = false;
+    updateCommand = DOCKER_UPDATE_COMMAND;
+    const labels = missing.map((repo) => repo.label).join(', ');
+    reason = `Faltan checkouts git en: ${labels}. La auto-actualización requiere los dos repositorios.`;
+  } else if (environment === 'production' && !allowSelfUpdate) {
+    canUpdate = false;
+    updateCommand = DOCKER_UPDATE_COMMAND;
+    reason = 'La auto-actualización está deshabilitada en producción. Define RUNLABQA_ALLOW_SELF_UPDATE=true para habilitarla o reconstruye las imágenes.';
+  }
+
+  return {
+    mode,
+    environment,
+    canUpdate,
+    reason,
+    updateCommand,
+    forced: normalizedForced !== 'auto',
+    allowSelfUpdate,
+    gitRepos: gitRepos.length,
+    totalRepos: repos.length,
+    repos,
+  };
+}
+
+function detectDeployment() {
+  return resolveDeployment({
+    repos: describeDeployment(REPOS),
+    environment: process.env.NODE_ENV === 'production' ? 'production' : 'development',
+    forced: process.env.RUNLABQA_DEPLOYMENT_MODE,
+    allowSelfUpdate: isTruthy(process.env.RUNLABQA_ALLOW_SELF_UPDATE),
+  });
+}
+
 // Estado de un repo sin modificar nada: sirve para el botón "buscar
 // actualizaciones" y para decidir si el update puede correr.
 async function repoStatus(repo) {
@@ -116,4 +205,12 @@ async function updateAll(emit) {
   return results;
 }
 
-module.exports = { REPOS, statusAll, repoStatus, updateAll, updateRepo };
+module.exports = {
+  REPOS,
+  statusAll,
+  repoStatus,
+  updateAll,
+  updateRepo,
+  detectDeployment,
+  resolveDeployment,
+};
