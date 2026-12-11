@@ -234,6 +234,9 @@ router.post('/run', async (req, res) => {
     if (workers) options.workers = workers;
     if (cfg && cfg.evidence) options.evidence = cfg.evidence;
     options.errorImagesPath = cfg && cfg.errorImagesPath ? cfg.errorImagesPath : '';
+    options.testReportEnabled = !!(cfg && cfg.testReportEnabled === true);
+    options.testReportPath = cfg && typeof cfg.testReportPath === 'string' ? cfg.testReportPath : '';
+    options.docsPath = cfg && typeof cfg.docsPath === 'string' ? cfg.docsPath : '';
 
     // Integración opcional: por defecto no cambia el comportamiento.
     const runtimeWait = waitForApps === true || (waitForApps === undefined && cfg.waitForApps === true);

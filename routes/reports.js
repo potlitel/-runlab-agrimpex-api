@@ -48,6 +48,28 @@ function listReportFiles(reportsDir) {
   return files;
 }
 
+const MARKDOWN_REPORT_FIELDS = [
+  'markdownReport',
+  'markdownReportPath',
+  'markdownReportName',
+  'markdownReportSize',
+  'markdownReportMtime',
+  'markdownReportSource',
+  'markdownReportError',
+  'markdownReportStatus',
+  'markdownReportDiagnostic',
+];
+
+/** Propaga sólo los campos Markdown presentes, sin tocar el resto del contrato. */
+function markdownReportFields(report) {
+  const out = {};
+  if (!report || typeof report !== 'object') return out;
+  for (const key of MARKDOWN_REPORT_FIELDS) {
+    if (report[key] !== undefined) out[key] = report[key];
+  }
+  return out;
+}
+
 router.get('/', (req, res) => {
   try {
     const REPORTS_DIR = req.profile.reportsDir;
@@ -56,7 +78,12 @@ router.get('/', (req, res) => {
       .map(({ id, path: filePath }) => {
         try {
           const content = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-          return { id, timestamp: content.timestamp, summary: content.summary };
+          return {
+            id,
+            timestamp: content.timestamp,
+            summary: content.summary,
+            ...markdownReportFields(content),
+          };
         } catch {
           return null;
         }
@@ -348,6 +375,9 @@ router.get('/:id/assets/*', (req, res) => {
   try {
     const reportId = req.params.id;
     const relPath = req.params[0] || '';
+    if (!relPath || relPath.includes('\0')) {
+      return res.status(400).json({ error: 'Asset no válido' });
+    }
     const found = findAssetsDir(req.profile.reportsDir, reportId);
     if (!found) return res.status(404).json({ error: 'Asset not found' });
     const assetsRoot = path.resolve(found);
@@ -355,10 +385,22 @@ router.get('/:id/assets/*', (req, res) => {
     if (!fullPath.startsWith(assetsRoot + path.sep) && fullPath !== assetsRoot) {
       return res.status(403).json({ error: 'Acceso denegado' });
     }
-    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+    let realPath;
+    try {
+      realPath = fs.realpathSync(fullPath);
+    } catch {
       return res.status(404).json({ error: 'Asset not found' });
     }
-    res.sendFile(fullPath);
+    if (!realPath.startsWith(assetsRoot + path.sep) && realPath !== assetsRoot) {
+      return res.status(403).json({ error: 'Acceso denegado' });
+    }
+    if (!fs.existsSync(realPath) || !fs.statSync(realPath).isFile()) {
+      return res.status(404).json({ error: 'Asset not found' });
+    }
+    if (path.extname(realPath).toLowerCase() === '.md') {
+      res.type('text/markdown; charset=utf-8');
+    }
+    res.sendFile(realPath);
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -393,6 +435,7 @@ router.get('/:id/export', (req, res) => {
       profile: { id: req.profile.id, name: req.profile.name },
       report: { id: req.params.id, timestamp: report.timestamp },
       summary: report.summary,
+      ...markdownReportFields(report),
       tests,
       sections: ['cover', 'summary', 'tests', 'evidence', 'footer'],
       source: 'api-export',

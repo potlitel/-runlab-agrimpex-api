@@ -89,3 +89,137 @@ test('POST /config conserva valores previos cuando llegan opciones inválidas', 
     scale: 'css',
   });
 });
+
+test('POST /config guarda docsPath, testReportEnabled y testReportPath sin perder campos', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runlab-config-md-'));
+  const project = path.join(root, 'project');
+  fs.mkdirSync(project, { recursive: true });
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    projectPath: project,
+    envPath: '/proyecto/.env',
+    playwrightCmd: 'npx playwright',
+    pytestCmd: 'pytest',
+    txtFolderPath: '/txt',
+    jsonDataPath: '/json',
+    seleniumRemoteUrl: 'http://grid',
+    errorImagesPath: '/errors',
+    workstationId: 'ws-1',
+    evidence: { screenshot: 'always' },
+    runtimeApps: [{ id: 'app', cwd: project }],
+    unknown: { keep: true },
+  }));
+  const req = {
+    body: {
+      docsPath: 'documentacion',
+      testReportEnabled: true,
+      testReportPath: 'reports/**/*.md',
+    },
+    profile: { config: configPath, reportsDir: path.join(root, 'reports'), collection: path.join(root, 'collection') },
+  };
+
+  const saved = await call(routeHandler('post'), req);
+  assert.strictEqual(saved.config.docsPath, 'documentacion');
+  assert.strictEqual(saved.config.testReportEnabled, true);
+  assert.strictEqual(saved.config.testReportPath, 'reports/**/*.md');
+  assert.strictEqual(saved.config.projectPath, project);
+  assert.strictEqual(saved.config.envPath, '/proyecto/.env');
+  assert.strictEqual(saved.config.txtFolderPath, '/txt');
+  assert.strictEqual(saved.config.jsonDataPath, '/json');
+  assert.strictEqual(saved.config.seleniumRemoteUrl, 'http://grid');
+  assert.strictEqual(saved.config.errorImagesPath, '/errors');
+  assert.strictEqual(saved.config.workstationId, 'ws-1');
+  assert.strictEqual(saved.config.unknown.keep, true);
+
+  const persisted = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+  assert.strictEqual(persisted.docsPath, 'documentacion');
+  assert.strictEqual(persisted.testReportEnabled, true);
+  assert.strictEqual(persisted.testReportPath, 'reports/**/*.md');
+  assert.deepStrictEqual(persisted.unknown, { keep: true });
+});
+
+test('POST /config mantiene docsPath y testReport previos si no se envían', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runlab-config-md-keep-'));
+  const project = path.join(root, 'project');
+  fs.mkdirSync(project, { recursive: true });
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    projectPath: project,
+    docsPath: 'docs',
+    testReportEnabled: true,
+    testReportPath: 'reports/resultado.md',
+    unknown: 'x',
+  }));
+  const req = {
+    body: { projectPath: project },
+    profile: { config: configPath, reportsDir: path.join(root, 'reports'), collection: path.join(root, 'collection') },
+  };
+
+  const saved = await call(routeHandler('post'), req);
+  assert.strictEqual(saved.config.docsPath, 'docs');
+  assert.strictEqual(saved.config.testReportEnabled, true);
+  assert.strictEqual(saved.config.testReportPath, 'reports/resultado.md');
+  assert.strictEqual(saved.config.unknown, 'x');
+});
+
+test('POST /config acepta docsPath vacío y rutas absolutas contenidas', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runlab-config-md-paths-'));
+  const project = path.join(root, 'project');
+  fs.mkdirSync(project, { recursive: true });
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({ projectPath: project }));
+  const profile = { config: configPath, reportsDir: path.join(root, 'reports'), collection: path.join(root, 'collection') };
+
+  const empty = await call(routeHandler('post'), {
+    body: { docsPath: '', testReportPath: '' },
+    profile,
+  });
+  assert.strictEqual(empty.config.docsPath, '');
+  assert.strictEqual(empty.config.testReportPath, '');
+
+  const absolute = await call(routeHandler('post'), {
+    body: { docsPath: path.join(project, 'documentacion'), testReportPath: path.join(project, 'reports', 'r.md') },
+    profile,
+  });
+  assert.strictEqual(absolute.config.docsPath, path.join(project, 'documentacion'));
+  assert.strictEqual(absolute.config.testReportPath, path.join(project, 'reports', 'r.md'));
+});
+
+test('POST /config rechaza docsPath/testReportPath fuera del proyecto y valores inválidos', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runlab-config-md-reject-'));
+  const project = path.join(root, 'project');
+  fs.mkdirSync(project, { recursive: true });
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({ projectPath: project }));
+  const profile = { config: configPath, reportsDir: path.join(root, 'reports'), collection: path.join(root, 'collection') };
+
+  const outside = await call(routeHandler('post'), {
+    body: { docsPath: path.join(root, 'outside') },
+    profile,
+  });
+  assert.strictEqual(outside.error, 'docsPath debe estar dentro de la carpeta del proyecto');
+
+  const traversal = await call(routeHandler('post'), {
+    body: { docsPath: '../docs' },
+    profile,
+  });
+  assert.match(traversal.error, /ruta no permitida/);
+
+  const nul = await call(routeHandler('post'), {
+    body: { docsPath: 'docs\0x' },
+    profile,
+  });
+  assert.match(nul.error, /ruta no permitida/);
+
+  const badEnabled = await call(routeHandler('post'), {
+    body: { testReportEnabled: 'si' },
+    profile,
+  });
+  assert.strictEqual(badEnabled.error, 'testReportEnabled debe ser booleano');
+
+  const badPath = await call(routeHandler('post'), {
+    body: { testReportPath: 'reports/../../x.md' },
+    profile,
+  });
+  assert.match(badPath.error, /ruta no permitida/);
+});

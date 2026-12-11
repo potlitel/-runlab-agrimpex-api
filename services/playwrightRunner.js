@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const runtime = require('./runtimeRegistry');
+const markdownTestReports = require('./markdownTestReports');
 
 const DEFAULT_REPORTS_DIR = path.join(__dirname, '..', 'reports');
 
@@ -812,6 +813,42 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
 
   // Publicar capturas de tests passed/failed/error a la carpeta global (galería de evidencias).
   try { publishEvidence(report, runAssetsDir, projectPath, options); } catch {}
+
+  // Reporte Markdown opcional generado por la suite. Se ejecuta también en
+  // corridas abortadas y nunca bloquea el resultado ni los eventos existentes.
+  if (options && options.testReportEnabled) {
+    try {
+      const found = markdownTestReports.findMarkdownTestReport({
+        projectPath,
+        testReportPath: options.testReportPath || '',
+        startedAt: startTime,
+        runAssetsDir,
+        reportsDir,
+      });
+      if (!found.ok) {
+        markdownTestReports.applyMarkdownReportDiagnostic(report, found);
+      } else {
+        const attached = markdownTestReports.attachMarkdownTestReport(report, {
+          source: found,
+          runAssetsDir,
+          reportId,
+          profileId,
+          reportsDir,
+        });
+        if (!attached.ok) {
+          markdownTestReports.applyMarkdownReportDiagnostic(report, attached);
+        }
+      }
+    } catch (e) {
+      markdownTestReports.applyMarkdownReportDiagnostic(
+        report,
+        markdownTestReports.diagnostic('scan-error')
+      );
+      try {
+        console.warn('[playwrightRunner] reporte Markdown omitido:', e && e.message ? e.message : e);
+      } catch {}
+    }
+  }
 
   safeMkdir(reportsDir);
   fs.writeFileSync(path.join(reportsDir, `${reportId}.json`), JSON.stringify(report, null, 2));

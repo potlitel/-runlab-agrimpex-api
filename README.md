@@ -452,6 +452,9 @@ docker compose up -d runlabqa-api
 | `jsonDataPath` | Carpeta de datos JSON (módulo `jsonData`) |
 | `errorImagesPath` | Carpeta de evidencias de error (módulo `errorImages`) |
 | `evidence` | (Opcional) Configuración de evidencias de ejecución Playwright; ver detalle abajo |
+| `docsPath` | (Opcional) Ruta de documentación Markdown. Vacío = `<projectPath>/docs`. Relativa al proyecto o absoluta **dentro** de `projectPath`. |
+| `testReportEnabled` | (Opcional, `false`) Adjuntar a cada corrida el reporte `.md` generado por la suite. |
+| `testReportPath` | (Opcional) Archivo `.md`, carpeta o glob del reporte dentro de `projectPath` (ej. `reports/**/*.md`). Vacío = patrones convencionales. |
 
 Ejemplos de referencia: `config.example.json`, `automation-config.example.json`.
 

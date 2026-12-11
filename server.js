@@ -59,6 +59,9 @@ app.use('/api', resolveProfile);
 app.use('/api/runtime/apps', require('./routes/runtimeApps'));
 
 app.use('/api/config', require('./routes/config'));
+// El router de documentación se monta antes que /api/tests para que
+// /api/tests/docs no caiga en las rutas genéricas de tests.
+app.use('/api/tests/docs', require('./routes/docs'));
 app.use('/api/tests', require('./routes/tests'));
 app.use('/api/features', require('./routes/features'));
 app.use('/api/env', requireFeature('variables'), require('./routes/env'));

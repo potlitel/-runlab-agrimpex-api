@@ -241,6 +241,36 @@ function writeConfig(p, data) {
   fs.writeFileSync(p, JSON.stringify(data, null, 2));
 }
 
+const { isInside: pathIsInside, hasTraversal: pathHasTraversal, isAbsoluteLike } = require('../services/markdownDocs');
+
+/**
+ * Valida `docsPath`/`testReportPath` sin exigir que el destino exista.
+ * - `''` es válido y significa "usar el valor por defecto".
+ * - Se rechazan NUL y segmentos `..`.
+ * - Las rutas absolutas deben quedar contenidas en `projectPath`.
+ */
+function validateConfigPath(rawValue, { projectPath, field }) {
+  if (rawValue === undefined) return { ok: true, skipped: true };
+  if (rawValue === null) return { ok: true, value: '' };
+  if (typeof rawValue !== 'string') {
+    return { ok: false, error: `${field} debe ser una cadena de texto` };
+  }
+  const value = rawValue.trim();
+  if (!value) return { ok: true, value: '' };
+  if (value.includes('\0') || pathHasTraversal(value)) {
+    return { ok: false, error: `${field} contiene una ruta no permitida` };
+  }
+  if (isAbsoluteLike(value)) {
+    const projectRoot = projectPath ? path.resolve(projectPath) : '';
+    const windowsOnly = path.win32.isAbsolute(value) && !path.isAbsolute(value);
+    const resolved = windowsOnly ? null : path.resolve(value);
+    if (!projectRoot || !resolved || !pathIsInside(projectRoot, resolved)) {
+      return { ok: false, error: `${field} debe estar dentro de la carpeta del proyecto` };
+    }
+  }
+  return { ok: true, value };
+}
+
 router.get('/', (req, res) => {
   try {
     const config = readConfig(req.profile.config);
@@ -260,7 +290,8 @@ router.post('/', (req, res) => {
     const {
       projectPath, envPath, playwrightCmd, pytestCmd,
       txtFolderPath, seleniumRemoteUrl, errorImagesPath, jsonDataPath,
-      workstationId, evidence, runtimeApps, waitForApps, requireApps
+      workstationId, evidence, runtimeApps, waitForApps, requireApps,
+      docsPath, testReportEnabled, testReportPath
     } = req.body;
 
     let prevProjectPath = '';
@@ -289,6 +320,30 @@ router.post('/', (req, res) => {
     }
 
     const projectChanged = !samePath(prevProjectPath, projectPath);
+    const nextProjectPath = projectPath !== undefined ? projectPath : prevProjectPath;
+
+    const docsPathCheck = validateConfigPath(docsPath, {
+      projectPath: nextProjectPath,
+      field: 'docsPath',
+    });
+    if (!docsPathCheck.ok) {
+      return res.status(400).json({ error: docsPathCheck.error, field: 'docsPath' });
+    }
+
+    if (testReportEnabled !== undefined && typeof testReportEnabled !== 'boolean') {
+      return res.status(400).json({
+        error: 'testReportEnabled debe ser booleano',
+        field: 'testReportEnabled',
+      });
+    }
+
+    const testReportPathCheck = validateConfigPath(testReportPath, {
+      projectPath: nextProjectPath,
+      field: 'testReportPath',
+    });
+    if (!testReportPathCheck.ok) {
+      return res.status(400).json({ error: testReportPathCheck.error, field: 'testReportPath' });
+    }
 
     // Apps bajo prueba: nunca se infieren de `projectPath` ni del README del
     // kit. Sólo se aceptan las declaradas explícitamente y se validan.
@@ -338,8 +393,9 @@ router.post('/', (req, res) => {
     }
 
     const updated = {
-      projectPath,
-      envPath,
+      ...prevConfig,
+      projectPath: nextProjectPath,
+      envPath: envPath !== undefined ? envPath : prevConfig.envPath,
       playwrightCmd: playwrightCmd !== undefined ? playwrightCmd : (prevPlaywrightCmd || ''),
       pytestCmd: pytestCmd !== undefined ? pytestCmd : prevPytestCmd,
       txtFolderPath: txtFolderPath !== undefined ? txtFolderPath : prevTxtFolderPath,
@@ -352,6 +408,12 @@ router.post('/', (req, res) => {
       requireApps: nextRuntimeOptions.requireApps,
       ...(finalEvidence ? { evidence: finalEvidence } : {})
     };
+
+    // Campos nuevos: sólo se escriben cuando vienen en el body. El spread de
+    // `prevConfig` conserva el valor previo (o la ausencia) en caso contrario.
+    if (!docsPathCheck.skipped) updated.docsPath = docsPathCheck.value;
+    if (testReportEnabled !== undefined) updated.testReportEnabled = testReportEnabled;
+    if (!testReportPathCheck.skipped) updated.testReportPath = testReportPathCheck.value;
 
     // Compatibilidad: si no hay playwrightCmd definido, mantener comportamiento previo con pytestCmd
     if (!updated.playwrightCmd && updated.pytestCmd) {
