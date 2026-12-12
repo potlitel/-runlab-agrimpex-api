@@ -10,6 +10,10 @@ const {
   normalizeRuntimeOptions,
   redactSecrets,
 } = require('../services/runtimeAppConfig');
+const {
+  normalizeNotificationsConfig,
+  notificationsInputError,
+} = require('../services/notificationManager');
 
 const RUNTIME_APP_PUBLIC_KEYS = [
   'id', 'name', 'cwd', 'healthUrl', 'startCommand', 'autoStart',
@@ -276,6 +280,7 @@ router.get('/', (req, res) => {
     const config = readConfig(req.profile.config);
     res.json({
       ...publicConfig(config),
+      notifications: normalizeNotificationsConfig(config.notifications),
       projectFeatures: {
         mcp: detectProjectMcp(config.projectPath || '')
       }
@@ -291,7 +296,7 @@ router.post('/', (req, res) => {
       projectPath, envPath, playwrightCmd, pytestCmd,
       txtFolderPath, seleniumRemoteUrl, errorImagesPath, jsonDataPath,
       workstationId, evidence, runtimeApps, waitForApps, requireApps,
-      docsPath, testReportEnabled, testReportPath
+      docsPath, testReportEnabled, testReportPath, notifications
     } = req.body;
 
     let prevProjectPath = '';
@@ -343,6 +348,14 @@ router.post('/', (req, res) => {
     });
     if (!testReportPathCheck.ok) {
       return res.status(400).json({ error: testReportPathCheck.error, field: 'testReportPath' });
+    }
+
+    const notificationsError = notificationsInputError(notifications);
+    if (notificationsError) {
+      return res.status(400).json({
+        error: notificationsError.error,
+        field: notificationsError.field,
+      });
     }
 
     // Apps bajo prueba: nunca se infieren de `projectPath` ni del README del
@@ -414,6 +427,9 @@ router.post('/', (req, res) => {
     if (!docsPathCheck.skipped) updated.docsPath = docsPathCheck.value;
     if (testReportEnabled !== undefined) updated.testReportEnabled = testReportEnabled;
     if (!testReportPathCheck.skipped) updated.testReportPath = testReportPathCheck.value;
+    if (notifications !== undefined) {
+      updated.notifications = normalizeNotificationsConfig(notifications, prevConfig.notifications);
+    }
 
     // Compatibilidad: si no hay playwrightCmd definido, mantener comportamiento previo con pytestCmd
     if (!updated.playwrightCmd && updated.pytestCmd) {

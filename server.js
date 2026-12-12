@@ -9,6 +9,7 @@ const resolveProfile = require('./middleware/resolveProfile');
 const swaggerSpec = require('./swagger');
 const agentRegistry = require('./services/agentRegistry');
 const { monitor: appRuntimeMonitor } = require('./services/appRuntimeMonitor');
+const docsWatcher = require('./services/docsWatcher');
 
 const app = express();
 const server = http.createServer(app);
@@ -73,6 +74,7 @@ app.use('/api/jsondata', requireFeature('jsonData'), require('./routes/jsondata'
 app.use('/api/docker', requireFeature('docker'), require('./routes/docker'));
 app.use('/api/schedules', requireFeature('schedules'), require('./routes/schedules'));
 app.use('/api/errors', requireFeature('errorImages'), require('./routes/errors'));
+app.use('/api/notifications', require('./routes/notifications'));
 
 // Swagger/OpenAPI docs (spec inicial; ampliar según se documenten más rutas)
 app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, { explorer: true }));
@@ -137,6 +139,7 @@ io.on('connection', (socket) => {
 // El monitor de apps tiene su propio intervalo y no bloquea al scheduler.
 require('./services/scheduler').start(io);
 appRuntimeMonitor.start(io);
+docsWatcher.start(io);
 
 const PORT = process.env.PORT || 3001;
 server.listen(PORT, () => {
@@ -144,6 +147,7 @@ server.listen(PORT, () => {
 });
 
 function shutdown() {
+  docsWatcher.stop();
   appRuntimeMonitor.close();
   io.close();
   server.close(() => process.exit(0));

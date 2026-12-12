@@ -5,10 +5,12 @@ const DATA_DIR = process.env.RUNLABQA_DATA_DIR || path.join(__dirname, '..');
 const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const INDEX_PATH = path.join(PROFILES_DIR, 'index.json');
 
+const DEFAULT_NOTIFICATIONS = { enabled: false, docs: true, testFailures: true };
 const DEFAULT_CONFIG = {
   projectPath: '', envPath: '', playwrightCmd: 'npx playwright', pytestCmd: 'pytest',
   txtFolderPath: '', seleniumRemoteUrl: '', errorImagesPath: '', jsonDataPath: '',
   workstationId: '', docsPath: '', testReportEnabled: false, testReportPath: '',
+  notifications: { ...DEFAULT_NOTIFICATIONS },
 };
 const DEFAULT_FEATURES = {
   variables: true, reports: true, txtData: true, jsonData: true,
@@ -112,6 +114,7 @@ function profilePaths(id) {
     features: path.join(dir, 'features.json'),
     entornos: path.join(dir, 'entornos.json'),
     schedules: path.join(dir, 'schedules.json'),
+    notifications: path.join(dir, 'notifications.json'),
     reportsDir: path.join(dir, 'reports'),
     dataDir: path.join(dir, 'data'),
     collection: path.join(dir, 'data', 'last-collection.json'),

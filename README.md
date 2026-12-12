@@ -648,10 +648,12 @@ Descubre los tests del proyecto Playwright sin ejecutarlos.
 ### 4) Ejecución de tests (`runner`)
 Orquesta corridas Playwright y emite progreso en vivo.
 - **Servicio:** `services/playwrightRunner.js` → `runTests(...)`, `abortExecution(profileId)`, `isRunning(profileId)`.
-- **Comando:** `npx playwright test <targets> [--project=X] [-g <filtro>] [--workers=N] --reporter=line,json` (targets derivados de los `testIds` seleccionados).
+- **Comando:** `npx playwright test <targets> [--project=X] [-g <filtro>] [--workers=N] --reporter=line,json` (targets derivados de los `testIds` seleccionados). Los argumentos se citan para el shell (`shellQuoteArg`), imprescindible para greps con alternancia `(?:a|b)` que, sin comillas, rompen el `sh -c`.
 - **Selección/filtros:** `testIds` (paths o ids `archivo::título`), `project`, `grep`, `workers` (payload/opciones).
 - **Entorno:** inyecta variables del perfil/proyecto (`env`/entornos guardados, `envPath`, overrides `params`/`paramsByTest`) y, si aplica, `SELENIUM_REMOTE_URL`.
-- **Streaming:** eventos por sala `profile:<id>` (`execution:started`, `test:started`, `test:completed`, `test:output`, `progress`, `execution:completed|aborted|preparing|prepare-failed`).
+- **Variante docker:** si el proceso corre en un contenedor (`/.dockerenv`) y el `.env` del kit define `RUNLABQA_DOCKER_HOST` (editable desde `/env`), el runner reescribe el host de `API_URL` hacia ese valor (login de `global-setup`, lado Node), agrega el host a `NO_PROXY`/`no_proxy` (el proxy del contenedor no debe interceptarlo) y genera un wrapper de config que reemplaza el `--host-resolver-rules=MAP localhost 127.0.0.1` del kit por `MAP localhost <IP del host>` **en cada project** (el `launchOptions` definido a nivel de project gana sobre el global). Así el navegador —dentro del contenedor— resuelve `localhost` al host donde viven los AUT, manteniendo origen y CORS idénticos a la corrida nativa (`BASE_URL` no se reescribe). En corrida nativa o de agente la var se ignora. Requisito: los AUT deben escuchar en `0.0.0.0` (no solo en `127.0.0.1`).
+- **Streaming:** eventos por sala `profile:<id>` (`execution:started`, `test:started`, `test:completed`, `test:output`, `progress`, `execution:warning`, `execution:completed|aborted|preparing|prepare-failed`).
+- **Diagnóstico:** si la corrida termina sin resultados parseables, `classifyRunFailure` clasifica la causa (proyecto inexistente, ningún test que coincida, comando ausente, reporte ilegible/faltante o error genérico de Playwright) y la informa vía `execution:warning` (toast + consola en la UI) y `errorMsg` en cada test afectado.
 - **Estado y concurrencia:** estado por perfil (`running/currentProc/aborted`), una ejecución activa por perfil; integrado con `runtimeRegistry`.
 - **Aborto:** `POST /api/tests/abort` → termina proceso hijo (SIGTERM/taskkill) y emite `execution:aborted`.
 
@@ -865,10 +867,13 @@ sequenceDiagram
 | `test:output` | Línea/salida del proceso | Consola/log en vivo |
 | `test:completed` | Un test terminó | Estado (passed/failed/skipped/error), duración/mensaje |
 | `progress` | Avance agregado | Barra/contador/porcentaje de avance |
+| `execution:warning` | Aviso no bloqueante (diagnóstico de corrida, evidencias descartadas) | Toast de aviso + línea en la consola/log |
 | `execution:completed` | Corrida finalizada | Resumen final, resultados consolidados y reporte |
 | `execution:aborted` | Corrida abortada | Estado abortado con avance parcial y resumen disponible |
 
 > Todos los eventos de ejecución se emiten en la sala `profile:<id>` e incluyen contexto de perfil cuando aplica.
+
+> **Corrida sin reporte JSON:** cuando Playwright termina sin generar resultados parseables, el runner redacta un mensaje accionable por causa (p. ej. *«El proyecto "chromium" no existe… Proyectos disponibles: …»*, *«Playwright no encontró ningún test para la selección…»*, *«…no escribió el reporte JSON en &lt;ruta&gt;»*), lo guarda en el `errorMsg` de cada test afectado y lo avisa con `execution:warning`.
 
 ### 6) Ciclo de vida de una ejecución (estado visual)
 
@@ -1052,6 +1057,7 @@ Ninguno exige `X-Profile-Id`. En `/health` una cabecera de perfil, aunque sea in
 | `test:completed` | runner | Fin de un test (`status`, `duration`, `errorMsg`, `attachments`, etc.) |
 | `test:output` | runner | Salida/líneas de ejecución |
 | `progress` | runner | Avance agregado (`current/total/percentage`) |
+| `execution:warning` | runner/scheduler/testControl | Aviso no bloqueante (`message`; p. ej. diagnóstico de corrida o evidencias descartadas) |
 | `execution:completed` | runner | Fin exitoso (`reportId`, `summary`) |
 | `execution:aborted` | runner | Corrida abortada |
 | `profiles:status` | runtimeRegistry | Estado global de perfiles ocupados (broadcast) |

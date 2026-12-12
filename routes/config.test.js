@@ -223,3 +223,96 @@ test('POST /config rechaza docsPath/testReportPath fuera del proyecto y valores 
   });
   assert.match(badPath.error, /ruta no permitida/);
 });
+
+test('GET /config completa notifications con defaults', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runlab-config-notif-default-'));
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({ projectPath: '/proyecto' }));
+
+  const loaded = await call(routeHandler('get'), { profile: { config: configPath } });
+  assert.deepStrictEqual(loaded.notifications, {
+    enabled: false,
+    docs: true,
+    testFailures: true,
+  });
+});
+
+test('POST /config persiste notifications y conserva valores en guardado parcial', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runlab-config-notif-'));
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    projectPath: '/proyecto',
+    notifications: { enabled: false, docs: true, testFailures: true },
+  }));
+  const profile = {
+    config: configPath,
+    reportsDir: path.join(root, 'reports'),
+    collection: path.join(root, 'collection'),
+  };
+
+  const enabled = await call(routeHandler('post'), {
+    body: { notifications: { enabled: true } },
+    profile,
+  });
+  assert.deepStrictEqual(enabled.config.notifications, {
+    enabled: true,
+    docs: true,
+    testFailures: true,
+  });
+  assert.deepStrictEqual(
+    JSON.parse(fs.readFileSync(configPath, 'utf-8')).notifications,
+    enabled.config.notifications
+  );
+
+  const partial = await call(routeHandler('post'), {
+    body: { notifications: { docs: false } },
+    profile,
+  });
+  assert.deepStrictEqual(partial.config.notifications, {
+    enabled: true,
+    docs: false,
+    testFailures: true,
+  });
+
+  // Un guardado sin `notifications` no altera el bloque existente.
+  const untouched = await call(routeHandler('post'), {
+    body: { projectPath: '/proyecto' },
+    profile,
+  });
+  assert.deepStrictEqual(untouched.config.notifications, {
+    enabled: true,
+    docs: false,
+    testFailures: true,
+  });
+});
+
+test('POST /config rechaza notifications con tipos inválidos', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runlab-config-notif-invalid-'));
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({ projectPath: '/proyecto' }));
+  const profile = {
+    config: configPath,
+    reportsDir: path.join(root, 'reports'),
+    collection: path.join(root, 'collection'),
+  };
+
+  const notObject = await call(routeHandler('post'), {
+    body: { notifications: 'si' },
+    profile,
+  });
+  assert.strictEqual(notObject.field, 'notifications');
+  assert.strictEqual(notObject.error, 'notifications debe ser un objeto');
+
+  const badField = await call(routeHandler('post'), {
+    body: { notifications: { docs: 'si' } },
+    profile,
+  });
+  assert.strictEqual(badField.field, 'notifications.docs');
+  assert.strictEqual(badField.error, 'notifications.docs debe ser booleano');
+
+  // Nada se persistió.
+  assert.strictEqual(
+    JSON.parse(fs.readFileSync(configPath, 'utf-8')).notifications,
+    undefined
+  );
+});

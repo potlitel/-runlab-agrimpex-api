@@ -7,6 +7,13 @@ const {
   runTests,
   buildArgs,
   deriveGrep,
+  classifyRunFailure,
+  shellQuoteArg,
+  rewriteUrlHost,
+  buildDockerHostEnv,
+  resolveHostIp,
+  readKitEnvValue,
+  createEvidenceConfigOverride,
   buildEvidenceEnv,
   EVIDENCE_ENV_DEFAULTS,
   collectAttachments,
@@ -510,4 +517,320 @@ test('un adjunto con path existente conserva su nombre y ruta', () => {
   assert.strictEqual(att.assetPath, 'test-results/captura-original.png');
   assert.strictEqual(att.path, existing);
   assert.ok(!fs.existsSync(path.join(runAssetsDir, 'attachments', 'captura-original.png')));
+});
+
+// ── Diagnóstico de corridas sin reporte JSON ─────────────────────────
+
+test('classifyRunFailure traduce cada causa en un mensaje accionable', () => {
+  const base = { reportPath: '/reports/r1.result.json' };
+
+  assert.strictEqual(classifyRunFailure({ ...base, aborted: true }).code, 'aborted');
+
+  const spawn = classifyRunFailure({ ...base, spawnError: new Error('spawn npx ENOENT') });
+  assert.strictEqual(spawn.code, 'spawn-error');
+  assert.ok(spawn.message.includes('spawn npx ENOENT'));
+
+  const command = classifyRunFailure({ ...base, exitCode: 127, stderrTail: 'sh: 1: npx: not found' });
+  assert.strictEqual(command.code, 'command-not-found');
+  assert.ok(command.message.includes('npx playwright'));
+
+  const malformed = classifyRunFailure({
+    ...base,
+    exitCode: 2,
+    stderrTail: '/bin/sh: syntax error: unexpected "("',
+  });
+  assert.strictEqual(malformed.code, 'malformed-command');
+  assert.ok(malformed.message.includes('syntax error'));
+  assert.ok(malformed.message.includes('argumentos de la corrida'));
+
+  const project = classifyRunFailure({
+    ...base,
+    exitCode: 1,
+    project: 'chromium',
+    stderrTail: 'Error: Project(s) chromium not found. Available projects: "inbond", "air-freight".',
+  });
+  assert.strictEqual(project.code, 'unknown-project');
+  assert.ok(project.message.includes('El proyecto "chromium" no existe'));
+  assert.ok(project.message.includes('"inbond", "air-freight"'));
+
+  const noTests = classifyRunFailure({ ...base, exitCode: 1, grep: 'login', stderrTail: 'Error: No tests found' });
+  assert.strictEqual(noTests.code, 'no-tests-matched');
+  assert.ok(noTests.message.includes('filtro "login"'));
+
+  const corrupt = classifyRunFailure({ ...base, jsonExists: true, jsonParseError: new Error('Unexpected end of JSON input') });
+  assert.strictEqual(corrupt.code, 'corrupt-report');
+  assert.ok(corrupt.message.includes('Unexpected end of JSON input'));
+
+  const missing = classifyRunFailure({ ...base, exitCode: 0 });
+  assert.strictEqual(missing.code, 'missing-report');
+  assert.ok(missing.message.includes('/reports/r1.result.json'));
+
+  const failed = classifyRunFailure({ ...base, exitCode: 1, stderrTail: 'Error: oops' });
+  assert.strictEqual(failed.code, 'playwright-failed');
+  assert.ok(failed.message.includes('código 1'));
+  assert.ok(failed.message.includes('Error: oops'));
+
+  const empty = classifyRunFailure({ ...base, jsonExists: true, exitCode: 0, project: 'chromium' });
+  assert.strictEqual(empty.code, 'empty-report');
+});
+
+test('shellQuoteArg protege los argumentos que el shell interpretaría', () => {
+  if (process.platform === 'win32') {
+    assert.strictEqual(shellQuoteArg('npx'), 'npx');
+    assert.strictEqual(shellQuoteArg('--reporter=line,json'), '--reporter=line,json');
+    assert.strictEqual(shellQuoteArg('(?:uno|dos)'), '"(?:uno|dos)"');
+    return;
+  }
+  assert.strictEqual(shellQuoteArg('npx'), 'npx');
+  assert.strictEqual(shellQuoteArg('--reporter=line,json'), '--reporter=line,json');
+  assert.strictEqual(shellQuoteArg('tests/a.spec.ts'), 'tests/a.spec.ts');
+  // La alternancia del grep es exactamente lo que rompía el sh -c.
+  assert.strictEqual(shellQuoteArg('(?:uno|dos)'), "'(?:uno|dos)'");
+  assert.strictEqual(shellQuoteArg('/ruta con espacios/spec.ts'), "'/ruta con espacios/spec.ts'");
+  assert.strictEqual(shellQuoteArg("it's"), "'it'\\''s'");
+});
+
+test('el grep con alternancia llega intacto al proceso (regresión del syntax error del shell)', async () => {
+  const events = [];
+  const fakeIo = { to: () => ({ emit(event, payload) { events.push({ event, payload }); } }), emit() {} };
+  const root = tempDir('runlab-quote-');
+  const reportsDir = path.join(root, 'reports');
+  const fakeScript = path.join(root, 'fake-playwright.js');
+  fs.writeFileSync(fakeScript, `
+const fs = require('fs');
+const grepIndex = process.argv.indexOf('-g');
+const grep = grepIndex === -1 ? '' : process.argv[grepIndex + 1];
+if (grep !== '(?:uno|dos)') {
+  fs.writeSync(2, 'grep llegó corrupto: ' + grep + '\\n');
+  process.exit(3);
+}
+fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify({
+  config: { rootDir: ${JSON.stringify(root)} },
+  suites: [{ title: 'a.spec.ts', file: 'a.spec.ts', specs: [
+    { title: 'uno', file: 'a.spec.ts', tests: [{ status: 'expected', results: [{ status: 'passed', duration: 5, attachments: [] }] }] },
+    { title: 'dos', file: 'a.spec.ts', tests: [{ status: 'expected', results: [{ status: 'passed', duration: 5, attachments: [] }] }] },
+  ] }],
+  stats: { expected: 2 },
+}));
+`);
+
+  const result = await runTests(
+    fakeIo, 'perfil-quote', ['a.spec.ts::uno', 'a.spec.ts::dos'], root,
+    `node ${fakeScript}`, {}, {}, reportsDir, { project: 'chromium' },
+  );
+
+  const stored = JSON.parse(fs.readFileSync(path.join(reportsDir, `${result.reportId}.json`), 'utf-8'));
+  assert.strictEqual(stored.summary.passed, 2, 'el proceso debe correr con el grep intacto');
+  assert.ok(!events.some((e) => e.event === 'execution:warning'), 'sin diagnóstico cuando el reporte se parsea');
+});
+
+test('una corrida sin reporte emite execution:warning y explica la causa', async () => {
+  const events = [];
+  const fakeIo = { to: () => ({ emit(event, payload) { events.push({ event, payload }); } }), emit() {} };
+  const root = tempDir('runlab-diag-');
+  const reportsDir = path.join(root, 'reports');
+  const fakeScript = path.join(root, 'fake-playwright.js');
+  fs.writeFileSync(fakeScript, `
+const fs = require('fs');
+fs.writeSync(2, 'Error: Project(s) chromium not found. Available projects: "inbond", "air-freight".\\n');
+process.exit(1);
+`);
+
+  const result = await runTests(
+    fakeIo, 'perfil-diag', ['a.spec.ts::uno'], root,
+    `node ${fakeScript}`, {}, {}, reportsDir, { project: 'chromium' },
+  );
+
+  const stored = JSON.parse(fs.readFileSync(path.join(reportsDir, `${result.reportId}.json`), 'utf-8'));
+  assert.strictEqual(stored.summary.errors, 1);
+  const fabricated = stored.tests[0];
+  assert.strictEqual(fabricated.status, 'error');
+  assert.ok(fabricated.errorMsg.includes('El proyecto "chromium" no existe'), fabricated.errorMsg);
+  assert.ok(fabricated.errorMsg.includes('"inbond", "air-freight"'));
+  assert.ok(fabricated.output.includes('Project(s) chromium not found'));
+
+  const warning = events.find((e) => e.event === 'execution:warning');
+  assert.ok(warning, 'la corrida sin reporte debe avisar a la UI');
+  assert.ok(warning.payload.message.includes('El proyecto "chromium" no existe'));
+  assert.strictEqual(warning.payload.profileId, 'perfil-diag');
+});
+
+test('una corrida sin error pero sin reporte indica la ruta esperada', async () => {
+  const fakeIo = { to: () => ({ emit() {} }), emit() {} };
+  const root = tempDir('runlab-noreport-');
+  const reportsDir = path.join(root, 'reports');
+  const fakeScript = path.join(root, 'fake-playwright.js');
+  fs.writeFileSync(fakeScript, `
+process.stdout.write('sin reporte\\n');
+`);
+
+  const result = await runTests(
+    fakeIo, 'perfil-noreport', ['a.spec.ts::uno'], root,
+    `node ${fakeScript}`, {}, {}, reportsDir, {},
+  );
+
+  const stored = JSON.parse(fs.readFileSync(path.join(reportsDir, `${result.reportId}.json`), 'utf-8'));
+  const expectedPath = path.join(reportsDir, `${result.reportId}.result.json`);
+  assert.ok(stored.tests[0].errorMsg.includes('no escribió el reporte JSON'), stored.tests[0].errorMsg);
+  assert.ok(stored.tests[0].errorMsg.includes(expectedPath));
+});
+
+test('un comando de Playwright inexistente se explica en lugar del mensaje genérico', async () => {
+  const fakeIo = { to: () => ({ emit() {} }), emit() {} };
+  const root = tempDir('runlab-cmd-');
+  const reportsDir = path.join(root, 'reports');
+
+  const result = await runTests(
+    fakeIo, 'perfil-cmd', ['a.spec.ts::uno'], root,
+    'runlab-comando-inexistente-xyz', {}, {}, reportsDir, {},
+  );
+
+  const stored = JSON.parse(fs.readFileSync(path.join(reportsDir, `${result.reportId}.json`), 'utf-8'));
+  const fabricated = stored.tests[0];
+  assert.ok(fabricated.errorMsg.includes('no se encontró en el servidor'), fabricated.errorMsg);
+  assert.ok(/not found/i.test(fabricated.output));
+});
+
+// --- Variante docker: RUNLABQA_DOCKER_HOST --------------------------------
+
+test('rewriteUrlHost cambia solo el host y preserva esquema, puerto y ruta', () => {
+  assert.strictEqual(rewriteUrlHost('http://127.0.0.1:8990', 'host.docker.internal'), 'http://host.docker.internal:8990');
+  assert.strictEqual(rewriteUrlHost('https://localhost:5000/app?x=1', '172.17.0.1'), 'https://172.17.0.1:5000/app?x=1');
+  assert.strictEqual(rewriteUrlHost('http://localhost', 'h.example'), 'http://h.example');
+  assert.strictEqual(rewriteUrlHost('no-es-url', 'h.example'), 'no-es-url');
+});
+
+test('buildDockerHostEnv reescribe API_URL y amplía no_proxy solo con la var presente', () => {
+  const { env, host } = buildDockerHostEnv({
+    RUNLABQA_DOCKER_HOST: 'host.docker.internal',
+    API_URL: 'http://127.0.0.1:8990',
+    BASE_URL: 'https://localhost:5000',
+    no_proxy: 'localhost,127.0.0.1,::1',
+  });
+  assert.strictEqual(host, 'host.docker.internal');
+  assert.strictEqual(env.API_URL, 'http://host.docker.internal:8990', 'sin barra final: global-setup concatena /authentication_token');
+  assert.strictEqual(env.BASE_URL, 'https://localhost:5000', 'BASE_URL no se toca: el origen lo resuelve el navegador y el CORS queda nativo');
+  assert.strictEqual(env.no_proxy, 'localhost,127.0.0.1,::1,host.docker.internal');
+  assert.strictEqual(env.NO_PROXY, 'localhost,127.0.0.1,::1,host.docker.internal', 'la variante ausente se siembra desde la otra');
+
+  const native = buildDockerHostEnv({ API_URL: 'http://localhost:8990' });
+  assert.strictEqual(native.host, '');
+  assert.strictEqual(native.env.API_URL, 'http://localhost:8990');
+  assert.strictEqual(native.env.NO_PROXY, undefined, 'sin la var no se toca nada');
+});
+
+test('resolveHostIp acepta IP literal y resuelve el localhost del sistema', async () => {
+  assert.strictEqual(await resolveHostIp('172.17.0.1'), '172.17.0.1');
+  assert.strictEqual(await resolveHostIp(''), '');
+  const ip = await resolveHostIp('localhost');
+  assert.ok(ip === '127.0.0.1' || ip === '::1', `se esperaba loopback, llegó "${ip}"`);
+});
+
+test('el wrapper de config reemplaza host-resolver-rules hacia el host en cada project', () => {
+  const root = tempDir('runlab-resolver-');
+  fs.writeFileSync(path.join(root, 'playwright.config.ts'), [
+    'export default {',
+    '  use: { ignoreHTTPSErrors: true },',
+    '  projects: [',
+    '    { name: "chromium", use: { channel: "chromium", launchOptions: { args: ["--host-resolver-rules=MAP localhost 127.0.0.1", "--foo"] } } },',
+    '    { name: "logistic", use: { launchOptions: { args: [] } } },',
+    '  ],',
+    '};',
+  ].join('\n'));
+
+  const wrapper = createEvidenceConfigOverride(root, null, '172.17.0.1', 'host.docker.internal');
+  assert.ok(wrapper && wrapper.endsWith('.ts'), 'se genera wrapper .ts para config .ts');
+  const content = fs.readFileSync(wrapper, 'utf-8');
+  assert.ok(content.includes('MAP localhost 172.17.0.1'), 'la regla apunta al host');
+  assert.ok(content.includes('patchUse(p && p.use)'), 'parchea el use de cada project (ahí gana launchOptions)');
+  assert.ok(content.includes('startsWith("--host-resolver-rules=")'), 'filtra la regla previa del kit');
+  assert.ok(content.includes('const RUNLAB_DOCKER_HOST = "host.docker.internal"'), 'incluye el snippet post-dotenv');
+  assert.ok(content.includes('process.env.API_URL = dm[1] + userinfo + RUNLAB_DOCKER_HOST + port + dm[3]'),
+    'reescribe API_URL después de que dotenv cargó .env.test/.env');
+  fs.unlinkSync(wrapper);
+
+  const dockerOnly = createEvidenceConfigOverride(root, null, '', 'host.docker.internal');
+  const dockerOnlyContent = fs.readFileSync(dockerOnly, 'utf-8');
+  assert.ok(dockerOnlyContent.includes('RUNLAB_DOCKER_HOST'), 'solo con la var docker también hay wrapper');
+  assert.ok(!dockerOnlyContent.includes('patchUse'), 'sin IP no se toca launchOptions');
+  fs.unlinkSync(dockerOnly);
+
+  const evidenceWrapper = createEvidenceConfigOverride(root, { screenshot: 'always' });
+  const evidenceContent = fs.readFileSync(evidenceWrapper, 'utf-8');
+  assert.ok(!evidenceContent.includes('patchUse'), 'sin regla se conserva el wrapper simple de evidencia');
+  assert.ok(!evidenceContent.includes('RUNLAB_DOCKER_HOST'), 'en corrida nativa el wrapper no lleva lógica docker');
+  fs.unlinkSync(evidenceWrapper);
+
+  assert.strictEqual(createEvidenceConfigOverride(root, null), null, 'sin evidencia ni regla no hay wrapper');
+});
+
+test('readKitEnvValue lee el .env del kit con precedencia .env.test sobre .env', () => {
+  const root = tempDir('runlab-kitenv-');
+  fs.writeFileSync(path.join(root, '.env'), 'API_URL=http://127.0.0.1:8990\nRUNLABQA_DOCKER_HOST="host.docker.internal"\n');
+  fs.writeFileSync(path.join(root, '.env.test'), 'API_URL=http://localhost:8990\n');
+
+  assert.strictEqual(readKitEnvValue(root, 'API_URL'), 'http://localhost:8990', '.env.test gana (dotenv no pisa)');
+  assert.strictEqual(readKitEnvValue(root, 'RUNLABQA_DOCKER_HOST'), 'host.docker.internal', 'comillas eliminadas');
+  assert.strictEqual(readKitEnvValue(root, 'NO_EXISTE'), '');
+
+  fs.unlinkSync(path.join(root, '.env.test'));
+  assert.strictEqual(readKitEnvValue(root, 'API_URL'), 'http://127.0.0.1:8990', 'sin .env.test cae a .env');
+  assert.strictEqual(readKitEnvValue('', 'API_URL'), '');
+});
+
+test('la corrida en variante docker aplica API_URL, no_proxy y el wrapper, y lo limpia al terminar', async () => {
+  const fakeIo = { to: () => ({ emit() {} }), emit() {} };
+  const events = [];
+  fakeIo.to = () => ({ emit(ev, payload) { events.push({ ev, payload }); } });
+
+  const root = tempDir('runlab-dockerhost-');
+  const reportsDir = path.join(root, 'reports');
+  fs.writeFileSync(path.join(root, 'playwright.config.ts'),
+    'export default { projects: [{ name: "chromium", use: { launchOptions: { args: ["--host-resolver-rules=MAP localhost 127.0.0.1"] } } }] };\n');
+  const probePath = path.join(root, 'env-probe.json');
+  const fakeScript = path.join(root, 'fake-playwright.js');
+  fs.writeFileSync(fakeScript, `
+const fs = require('fs');
+fs.writeFileSync(process.env.PROBE_FILE, JSON.stringify({
+  api: process.env.API_URL,
+  base: process.env.BASE_URL,
+  noProxy: process.env.no_proxy,
+}));
+fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify({
+  config: { rootDir: ${JSON.stringify(root)} },
+  suites: [],
+  stats: {},
+}));
+`);
+
+  const prevForce = process.env.RUNLABQA_IN_DOCKER;
+  process.env.RUNLABQA_IN_DOCKER = '1';
+  try {
+    const result = await runTests(
+      fakeIo, 'perfil-dockerhost', ['spec.spec.ts'], root,
+      `node ${fakeScript}`, {
+        RUNLABQA_DOCKER_HOST: 'host.docker.internal',
+        PROBE_FILE: probePath,
+        API_URL: 'http://127.0.0.1:8990',
+        BASE_URL: 'https://localhost:5000',
+        no_proxy: 'localhost,127.0.0.1,::1',
+      }, {}, reportsDir, {},
+    );
+    assert.ok(result, 'la corrida termina');
+
+    const probe = JSON.parse(fs.readFileSync(probePath, 'utf-8'));
+    assert.strictEqual(probe.api, 'http://host.docker.internal:8990');
+    assert.strictEqual(probe.base, 'https://localhost:5000');
+    assert.strictEqual(probe.noProxy, 'localhost,127.0.0.1,::1,host.docker.internal');
+
+    const leftovers = fs.readdirSync(root).filter((f) => f.startsWith('.playwright.config.runlab-override.'));
+    assert.deepStrictEqual(leftovers, [], 'el wrapper temporal se elimina al terminar');
+
+    const lines = events.filter((e) => e.ev === 'test:output').map((e) => e.payload.line);
+    assert.ok(lines.some((l) => l.includes('Variante docker') && l.includes('RUNLABQA_DOCKER_HOST=host.docker.internal')),
+      'deja rastro en el log de la corrida');
+  } finally {
+    if (prevForce === undefined) delete process.env.RUNLABQA_IN_DOCKER;
+    else process.env.RUNLABQA_IN_DOCKER = prevForce;
+  }
 });

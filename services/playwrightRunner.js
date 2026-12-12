@@ -1,9 +1,12 @@
 const { spawn } = require('child_process');
+const dns = require('dns');
 const fs = require('fs');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const runtime = require('./runtimeRegistry');
 const markdownTestReports = require('./markdownTestReports');
+const { readEnv } = require('./envManager');
 
 const DEFAULT_REPORTS_DIR = path.join(__dirname, '..', 'reports');
 
@@ -267,9 +270,47 @@ function buildEvidenceUseOverride(evidence) {
   return Object.keys(use).length ? use : null;
 }
 
-function createEvidenceConfigOverride(projectPath, evidence) {
+/**
+ * Snippet generado dentro del wrapper: corre DESPUÉS de que el config base
+ * cargó sus `.env` con dotenv (`.env.test` gana) y reescribe `API_URL` hacia
+ * `RUNLABQA_DOCKER_HOST` + amplía `NO_PROXY`/`no_proxy`. Así cubre también las
+ * corridas que no inyectan envVars desde la UI, y es idempotente con la
+ * reescritura hecha en el entorno de spawn.
+ */
+function buildDockerEnvSnippet(dockerHost) {
+  const pattern = '^([a-zA-Z][\\w+.-]*://)([^/?#]*)([\\s\\S]*)$';
+  return `
+const RUNLAB_DOCKER_HOST = ${JSON.stringify(dockerHost)};
+if (process.env.API_URL) {
+  const dm = new RegExp(${JSON.stringify(pattern)}).exec(String(process.env.API_URL));
+  if (dm) {
+    const at = dm[2].lastIndexOf("@");
+    const userinfo = at !== -1 ? dm[2].slice(0, at + 1) : "";
+    let h = at !== -1 ? dm[2].slice(at + 1) : dm[2];
+    let port = "";
+    if (h.startsWith("[")) {
+      const close = h.indexOf("]");
+      if (close !== -1) { port = h.slice(close + 1); h = h.slice(0, close + 1); }
+    } else {
+      const colon = h.lastIndexOf(":");
+      if (colon !== -1) { port = h.slice(colon); h = h.slice(0, colon); }
+    }
+    if (h) process.env.API_URL = dm[1] + userinfo + RUNLAB_DOCKER_HOST + port + dm[3];
+  }
+}
+for (const k of ["NO_PROXY", "no_proxy"]) {
+  if (!process.env[k]) process.env[k] = process.env[k === "NO_PROXY" ? "no_proxy" : "NO_PROXY"] || "";
+  const parts = String(process.env[k] || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!parts.includes(RUNLAB_DOCKER_HOST)) parts.push(RUNLAB_DOCKER_HOST);
+  process.env[k] = parts.join(",");
+}
+`;
+}
+
+function createEvidenceConfigOverride(projectPath, evidence, resolverIp = '', dockerHost = '') {
   const useOverride = buildEvidenceUseOverride(evidence);
-  if (!useOverride) return null;
+  const useResolver = Boolean(resolverIp);
+  if (!useOverride && !useResolver && !dockerHost) return null;
   const configPath = findPlaywrightConfig(projectPath);
   if (!configPath) return null;
 
@@ -277,19 +318,42 @@ function createEvidenceConfigOverride(projectPath, evidence) {
   const configDir = path.dirname(path.resolve(configPath));
   // Usar nombre relativo desde el mismo directorio para preservar resolución de rutas relativas del config base.
   const baseName = path.basename(configPath);
-  const jsonOverride = JSON.stringify(useOverride);
+  const jsonOverride = JSON.stringify(useOverride || {});
+  const ruleLiteral = JSON.stringify(`${HOST_RESOLVER_FLAG_PREFIX}MAP localhost ${resolverIp}`);
+  // Con regla de resolución, el wrapper parchea `use`: fusiona el override de
+  // evidencia y reemplaza el --host-resolver-rules del kit
+  // (MAP localhost 127.0.0.1) por uno hacia el host. Se aplica al use global y
+  // al de cada project: el kit define launchOptions dentro de los projects y
+  // ahí gana sobre el use global. Sin regla se conserva el wrapper simple.
+  const patchUseSnippet = useResolver ? `
+const RESOLVER_RULE = ${ruleLiteral};
+const patchUse = (u) => {
+  if (!u) return u;
+  const next = { ...u, ...override };
+  const args = (u.launchOptions && u.launchOptions.args) || [];
+  const filtered = args.filter((a) => !String(a).startsWith(${JSON.stringify(HOST_RESOLVER_FLAG_PREFIX)}));
+  next.launchOptions = { ...(u.launchOptions || {}), args: [...filtered, RESOLVER_RULE] };
+  return next;
+};
+const projects = Array.isArray(base && base.projects)
+  ? base.projects.map((p) => ({ ...p, use: patchUse(p && p.use) }))
+  : (base && base.projects);
+` : '';
+  const simpleExport = '{ ...base, use: { ...(base && base.use ? base.use : {}), ...override } }';
+  const patchedExport = '{ ...base, use: patchUse(base && base.use), projects }';
+  const dockerSnippet = dockerHost ? buildDockerEnvSnippet(dockerHost) : '';
   let wrapperExt = '.cjs';
   let content = '';
 
   if (ext === '.mjs') {
     wrapperExt = '.mjs';
-    content = `import baseConfig from ${JSON.stringify('./' + baseName)};\nconst base = baseConfig && baseConfig.default ? baseConfig.default : baseConfig;\nconst override = ${jsonOverride};\nexport default { ...base, use: { ...(base && base.use ? base.use : {}), ...override } };\n`;
+    content = `import baseConfig from ${JSON.stringify('./' + baseName)};\nconst base = baseConfig && baseConfig.default ? baseConfig.default : baseConfig;\nconst override = ${jsonOverride};\n${dockerSnippet}${patchUseSnippet}export default ${useResolver ? patchedExport : simpleExport};\n`;
   } else if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
     wrapperExt = ext;
-    content = `import baseConfig from ${JSON.stringify('./' + baseName)};\nconst base: any = (baseConfig as any)?.default ?? baseConfig;\nconst override = ${jsonOverride} as any;\nexport default { ...base, use: { ...(base?.use || {}), ...override } };\n`;
+    content = `import baseConfig from ${JSON.stringify('./' + baseName)};\nconst base: any = (baseConfig as any)?.default ?? baseConfig;\nconst override = ${jsonOverride} as any;\n${dockerSnippet}${patchUseSnippet}export default ${useResolver ? patchedExport : simpleExport};\n`;
   } else {
     wrapperExt = '.cjs';
-    content = `const baseConfig = require(${JSON.stringify('./' + baseName)});\nconst base = baseConfig && baseConfig.default ? baseConfig.default : baseConfig;\nconst override = ${jsonOverride};\nmodule.exports = { ...base, use: { ...(base && base.use ? base.use : {}), ...override } };\n`;
+    content = `const baseConfig = require(${JSON.stringify('./' + baseName)});\nconst base = baseConfig && baseConfig.default ? baseConfig.default : baseConfig;\nconst override = ${jsonOverride};\n${dockerSnippet}${patchUseSnippet}module.exports = ${useResolver ? patchedExport : simpleExport};\n`;
   }
 
   const wrapperPath = path.join(configDir, `.playwright.config.runlab-override.${Date.now()}${wrapperExt}`);
@@ -678,6 +742,277 @@ function deriveSummary(tests, jsonStats, durationSec) {
   return { total, passed, failed, errors, skipped, duration: durationSec };
 }
 
+/** Conserva solo los últimos caracteres de salida de un stream para diagnósticos. */
+function createTailCapture(limit = 4000) {
+  let buffer = '';
+  return {
+    push(chunk) {
+      buffer = (buffer + String(chunk)).slice(-limit);
+    },
+    text() {
+      return buffer.trim();
+    },
+  };
+}
+
+/** Primera línea que parece el error real de Playwright (`Error: ...`). */
+function firstErrorLine(output) {
+  const line = String(output || '').split(/\r?\n/).find((l) => /^\s*Error\b/i.test(l));
+  return line ? line.trim() : '';
+}
+
+/** Recorta una salida conservando el final, para adjuntarla a un mensaje. */
+function trimOutput(output, limit = 600) {
+  const text = String(output || '').trim();
+  if (text.length <= limit) return text;
+  return '…' + text.slice(-limit);
+}
+
+/**
+ * Cita un argumento para que sobreviva al shell usado por `spawn` con
+ * `shell: true` (Node une file+args con espacios, sin escapar). Sin esto, un
+ * `--grep` con alternancia `(?:a|b)` rompe la línea de comandos:
+ * `/bin/sh: syntax error: unexpected "("`.
+ */
+function shellQuoteArg(value) {
+  const s = String(value);
+  if (process.platform === 'win32') {
+    // cmd.exe: comillar cuando hay espacios o caracteres especiales.
+    if (!s || !/[\s"&|<>^()!;,]/.test(s)) return s;
+    return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+  }
+  // sh: sin comillas, los metacaracteres ( | & < > $ ` \ " ' y espacio)
+  // se interpretan. Lo seguro pasa tal cual; el resto va entre comillas simples.
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+// --- Variante docker -------------------------------------------------------
+// Cuando la API corre en un contenedor, el `.env` del kit sigue apuntando a
+// localhost/127.0.0.1, que dentro del contenedor es el propio contenedor y no
+// el host donde viven los AUT. `RUNLABQA_DOCKER_HOST` (editable desde /env)
+// declara la dirección del host; solo se aplica si el proceso está en Docker,
+// para que la corrida nativa no cambie de comportamiento.
+
+const DOCKER_HOST_ENV_KEY = 'RUNLABQA_DOCKER_HOST';
+const HOST_RESOLVER_FLAG_PREFIX = '--host-resolver-rules=';
+
+function isDockerRuntime() {
+  const forced = process.env.RUNLABQA_IN_DOCKER;
+  if (forced === '1') return true;
+  if (forced === '0') return false;
+  try {
+    return fs.existsSync('/.dockerenv');
+  } catch {
+    return false;
+  }
+}
+
+/** Reemplaza solo el host de una URL conservando esquema, puerto, ruta y formato. */
+function rewriteUrlHost(value, host) {
+  const s = String(value);
+  const m = /^([a-zA-Z][\w+.-]*:\/\/)([^/?#]*)([\s\S]*)$/.exec(s);
+  if (!m) return s;
+  const at = m[2].lastIndexOf('@');
+  const userinfo = at !== -1 ? m[2].slice(0, at + 1) : '';
+  let currentHost = at !== -1 ? m[2].slice(at + 1) : m[2];
+  let port = '';
+  if (currentHost.startsWith('[')) {
+    const close = currentHost.indexOf(']');
+    if (close === -1) return s;
+    port = currentHost.slice(close + 1);
+    currentHost = currentHost.slice(0, close + 1);
+  } else {
+    const colon = currentHost.lastIndexOf(':');
+    if (colon !== -1) {
+      port = currentHost.slice(colon);
+      currentHost = currentHost.slice(0, colon);
+    }
+  }
+  if (!currentHost) return s;
+  const newHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return m[1] + userinfo + newHost + port + m[3];
+}
+
+/**
+ * Prepara el entorno de la corrida para la variante docker: reescribe
+ * `API_URL` hacia `RUNLABQA_DOCKER_HOST` (el login de global-setup es
+ * Node-side y Node no participa en la regla de resolución del navegador) y
+ * agrega el host a `NO_PROXY`/`no_proxy` para que Chromium y el request
+ * context de Playwright no manden esos pedidos por el proxy del contenedor.
+ * `BASE_URL` NO se reescribe: el navegador llega vía `--host-resolver-rules`
+ * y así el origen (`https://localhost:5000`) y el CORS quedan idénticos a la
+ * corrida nativa.
+ */
+function buildDockerHostEnv(envVars) {
+  const source = envVars && typeof envVars === 'object' ? envVars : {};
+  const host = String(source[DOCKER_HOST_ENV_KEY] || '').trim();
+  if (!host) return { env: source, host: '' };
+  const env = { ...source };
+  if (env.API_URL) env.API_URL = rewriteUrlHost(env.API_URL, host);
+  for (const key of ['NO_PROXY', 'no_proxy']) {
+    if (env[key] === undefined || env[key] === '') {
+      // Si solo existe la otra variante de caso, sembrarla para no perder sus
+      // hosts al crear la que falta.
+      const sibling = key === 'NO_PROXY' ? env.no_proxy : env.NO_PROXY;
+      if (sibling) env[key] = sibling;
+    }
+    const parts = String(env[key] || '').split(',').map((p) => p.trim()).filter(Boolean);
+    if (!parts.includes(host)) parts.push(host);
+    env[key] = parts.join(',');
+  }
+  return { env, host };
+}
+
+/** IP literal o resolución del alias (p. ej. host.docker.internal vía /etc/hosts). */
+async function resolveHostIp(host) {
+  if (!host) return '';
+  if (net.isIP(host)) return host;
+  try {
+    const { address } = await dns.promises.lookup(host);
+    return address || '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Lee una variable de los archivos `.env` del kit con la misma precedencia que
+ * `playwright.config.ts` (`.env.test` primero, `.env` después; dotenv no pisa
+ * lo ya cargado). Sirve cuando la corrida no inyecta envVars (envSource none).
+ */
+function readKitEnvValue(projectPath, key) {
+  if (!projectPath || !key) return '';
+  for (const name of ['.env.test', '.env']) {
+    try {
+      const full = path.join(projectPath, name);
+      if (!fs.existsSync(full)) continue;
+      const entry = readEnv(full).find((v) => !v.isComment && v.key === key);
+      const value = entry ? String(entry.value || '').trim().replace(/^(['"])([\s\S]*)\1$/, '$2') : '';
+      if (value) return value;
+    } catch {
+      // archivo ilegible: continuar con el siguiente
+    }
+  }
+  return '';
+}
+
+/**
+ * Clasifica una corrida que terminó sin resultados parseables y redacta un
+ * mensaje accionable para la UI. Usa el código de salida, las últimas líneas
+ * de stdout/stderr y el estado del reporte JSON. El orden importa: primero
+ * las señales textuales de Playwright, después el archivo y por último el
+ * caso genérico.
+ */
+function classifyRunFailure({
+  aborted = false,
+  spawnError = null,
+  exitCode = null,
+  reportPath = '',
+  jsonExists = false,
+  jsonParseError = null,
+  stdoutTail = '',
+  stderrTail = '',
+  project = '',
+  grep = '',
+} = {}) {
+  const output = [stderrTail, stdoutTail].filter((s) => s && s.trim()).join('\n').trim();
+  const scope = [project ? `proyecto "${project}"` : '', grep ? `filtro "${grep}"` : '']
+    .filter(Boolean).join(', ');
+
+  if (aborted) return { code: 'aborted', message: 'Ejecución abortada' };
+
+  if (spawnError) {
+    return {
+      code: 'spawn-error',
+      message: `No se pudo lanzar el comando de Playwright (${spawnError.message}). ` +
+        'Verifica que exista en el servidor y que las dependencias del proyecto estén instaladas.',
+    };
+  }
+
+  // Shell sin el comando: "sh: 1: npx: not found", "command not found", ENOENT…
+  if (/(?:command not found|: not found\b|not recognized as an internal or external command|ENOENT)/i.test(output)) {
+    return {
+      code: 'command-not-found',
+      message: 'El comando de Playwright no se encontró en el servidor. ' +
+        'Revisa el comando configurado en el perfil (npx playwright) y ejecuta `npm install` en el proyecto AUT.' +
+        (output ? `\n\n${trimOutput(output, 300)}` : ''),
+    };
+  }
+
+  // El shell rechazó la línea de comandos (p. ej. un grep sin citar).
+  const shellErrorLine = output.split(/\r?\n/).find((l) => /syntax error[: ]/i.test(l)) || '';
+  if (shellErrorLine) {
+    return {
+      code: 'malformed-command',
+      message: `El shell rechazó el comando de Playwright (${shellErrorLine.trim()}). ` +
+        'Revisa los argumentos de la corrida (filtro de títulos, rutas con espacios) y el comando del perfil.' +
+        (output ? `\n\n${trimOutput(output, 300)}` : ''),
+    };
+  }
+
+  // Proyecto inexistente: 'Project(s) X not found. Available projects: "a", "b"'.
+  const projectMatch = output.match(/Project\(s\) (.+?) not found\. Available projects: (.+)/i);
+  if (projectMatch || /No projects matched/i.test(output)) {
+    const asked = projectMatch ? projectMatch[1].trim() : project;
+    const available = projectMatch
+      ? projectMatch[2].trim().replace(/[.\s]+$/, '')
+      : ((output.match(/Available projects: (.+)/i) || [])[1] || '').trim().replace(/[.\s]+$/, '');
+    return {
+      code: 'unknown-project',
+      message: `El proyecto "${asked || '?'}" no existe en la configuración de Playwright del AUT.` +
+        (available ? ` Proyectos disponibles: ${available}.` : '') +
+        ' Selecciona un proyecto válido y vuelve a ejecutar.',
+    };
+  }
+
+  // Selección vacía: 'No tests found' (grep, archivos o proyecto filtran todo).
+  if (/No tests found/i.test(output)) {
+    return {
+      code: 'no-tests-matched',
+      message: `Playwright no encontró ningún test para la selección${scope ? ` (${scope})` : ''}. ` +
+        'Comprueba que los archivos y títulos elegidos sigan vigentes en el kit.',
+    };
+  }
+
+  if (jsonParseError) {
+    return {
+      code: 'corrupt-report',
+      message: `El reporte JSON de Playwright quedó ilegible (${jsonParseError.message}). ` +
+        'La corrida probablemente terminó de forma abrupta; revisa la consola del run.',
+    };
+  }
+
+  const cause = firstErrorLine(output);
+  const tailBlock = output ? `\n\nÚltimas líneas de salida:\n${trimOutput(output)}` : '';
+
+  if (jsonExists) {
+    const codeLabel = exitCode === null ? '' : ` (código ${exitCode})`;
+    const head = exitCode === 0
+      ? 'Playwright terminó correctamente pero el reporte no contiene tests'
+      : `Playwright terminó con error${codeLabel} y el reporte no contiene tests`;
+    return {
+      code: exitCode === 0 ? 'empty-report' : 'playwright-failed',
+      message: `${head}${scope ? ` (${scope})` : ''}.` + (cause ? ` Causa: ${cause}` : '') + tailBlock,
+    };
+  }
+
+  if (exitCode === 0) {
+    return {
+      code: 'missing-report',
+      message: `Playwright terminó correctamente pero no escribió el reporte JSON en ${reportPath}. ` +
+        'Suele deberse a una versión antigua de @playwright/test que ignora PLAYWRIGHT_JSON_OUTPUT_FILE; ' +
+        'actualiza el kit o revisa el reporter "json" de la config.',
+    };
+  }
+
+  return {
+    code: 'playwright-failed',
+    message: `Playwright terminó con error${exitCode === null ? '' : ` (código ${exitCode})`} y no generó el reporte JSON.` +
+      (cause ? ` Causa: ${cause}` : '') + tailBlock,
+  };
+}
+
 async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'npx playwright', envVars = {}, paramsByTest = {}, reportsDir = DEFAULT_REPORTS_DIR, options = {}) {
   const s = _state(profileId);
   s.running = true;
@@ -700,11 +1035,38 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
     ...projectPayload,
   });
 
+  // Variante docker: traduce RUNLABQA_DOCKER_HOST a un entorno usable
+  // (API_URL + no_proxy) y a la regla de resolución del navegador. Si la UI no
+  // inyecta envVars (envSource none), la var se lee del .env del kit con la
+  // misma precedencia que dotenv y la reescritura post-dotenv la hace el
+  // wrapper de config.
+  const dockerHostEnv = isDockerRuntime()
+    ? buildDockerHostEnv(envVars)
+    : { env: envVars || {}, host: '' };
+  let dockerHost = dockerHostEnv.host;
+  if (isDockerRuntime() && !dockerHost) {
+    dockerHost = readKitEnvValue(projectPath, DOCKER_HOST_ENV_KEY);
+  }
+  let resolverIp = '';
+  if (dockerHost) {
+    resolverIp = await resolveHostIp(dockerHost);
+    const dockerLog = '[playwrightRunner] Variante docker: ' +
+      `RUNLABQA_DOCKER_HOST=${dockerHost}` +
+      (dockerHostEnv.env.API_URL && dockerHostEnv.env.API_URL !== (envVars || {}).API_URL
+        ? ` | API_URL=${dockerHostEnv.env.API_URL}` : '') +
+      (resolverIp
+        ? ` | ${HOST_RESOLVER_FLAG_PREFIX}MAP localhost ${resolverIp}`
+        : ' | sin IP resoluble: sin regla de resolución del navegador') +
+      ` | no_proxy+=${dockerHost}`;
+    console.log(dockerLog);
+    emit(io, profileId, 'test:output', { id: ids[0] || '', line: dockerLog + '\n', ...projectPayload });
+  }
+
   let overrideConfigPath = null;
   const evidence = options && options.evidence;
-  if (evidence) {
+  if (evidence || dockerHost) {
     try {
-      overrideConfigPath = createEvidenceConfigOverride(projectPath, evidence);
+      overrideConfigPath = createEvidenceConfigOverride(projectPath, evidence, resolverIp, dockerHost);
     } catch (e) {
       // No bloquear ejecución si falla el override; se usará config del proyecto.
       console.warn('[playwrightRunner] No se pudo aplicar override de evidencias:', e && e.message ? e.message : e);
@@ -728,13 +1090,20 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
   let completedSeen = 0;
   const totalForProgress = ids.length || 0;
 
-  const proc = spawn(cmd, args, {
+  // Diagnóstico de la corrida: últimas líneas de cada stream y resultado del
+  // proceso, para explicar el caso en el que no haya reporte JSON.
+  const stdoutTail = createTailCapture();
+  const stderrTail = createTailCapture();
+  let exitCode = null;
+  let spawnError = null;
+
+  const proc = spawn(shellQuoteArg(cmd), args.map(shellQuoteArg), {
     cwd: projectPath,
     shell: true,
     detached: process.platform !== 'win32',
     env: {
       ...process.env,
-      ...(envVars || {}),
+      ...(dockerHostEnv.env || {}),
       ...evidenceEnv,
       // Intento de dirigir salida JSON a archivo cuando se usa reporter json
       PLAYWRIGHT_JSON_OUTPUT_NAME: jsonOutPath,
@@ -745,6 +1114,7 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
 
   proc.stdout.on('data', (data) => {
     const text = data.toString();
+    stdoutTail.push(text);
     lineBuffer += text;
     const lines = lineBuffer.split(/\r?\n/);
     lineBuffer = lines.pop() || '';
@@ -762,12 +1132,19 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
 
   proc.stderr.on('data', (data) => {
     const text = data.toString();
+    stderrTail.push(text);
     emit(io, profileId, 'test:output', { id: ids[0] || '', line: text, ...projectPayload });
   });
 
   await new Promise((resolveClose) => {
-    proc.on('close', () => resolveClose());
-    proc.on('error', () => resolveClose());
+    proc.on('close', (code) => {
+      exitCode = code;
+      resolveClose();
+    });
+    proc.on('error', (err) => {
+      spawnError = err;
+      resolveClose();
+    });
   });
 
   const totalDuration = (Date.now() - startTime) / 1000;
@@ -775,19 +1152,47 @@ async function runTests(io, profileId, testIds, projectPath, playwrightCmd = 'np
   // Intentar cargar JSON de resultados (archivo o stdout embebido no disponible aquí;
   // si no existe, generamos un reporte mínimo a partir de lo conocido).
   let json = null;
+  let jsonExists = false;
+  let jsonParseError = null;
   try {
-    if (fs.existsSync(jsonOutPath)) {
-      json = JSON.parse(fs.readFileSync(jsonOutPath, 'utf-8'));
-    }
-  } catch {
+    jsonExists = fs.existsSync(jsonOutPath);
+    if (jsonExists) json = JSON.parse(fs.readFileSync(jsonOutPath, 'utf-8'));
+  } catch (e) {
     json = null;
+    jsonParseError = e instanceof Error ? e : new Error(String(e));
   }
 
   let tests = json ? flattenJsonReport(json, projectPath) : [];
   if (!tests.length && ids.length) {
-    // Fallback: construir resultados mínimos si no pudimos parsear JSON estructurado.
-    const status = s.aborted ? 'error' : 'error';
-    tests = ids.map(id => ({ id, status, duration: 0, output: '', errorMsg: s.aborted ? 'Ejecución abortada' : 'No se pudo obtener el reporte JSON de Playwright.', attachments: [] }));
+    // Fallback: resultados mínimos con un diagnóstico accionable (código de
+    // salida, últimas líneas de Playwright y estado del reporte) en lugar del
+    // mensaje genérico anterior.
+    const grepUsed = options.grep || (paramsByTest && paramsByTest.__grep) || deriveGrep(ids) || '';
+    const diagnostic = classifyRunFailure({
+      aborted: s.aborted,
+      spawnError,
+      exitCode,
+      reportPath: jsonOutPath,
+      jsonExists,
+      jsonParseError,
+      stdoutTail: stdoutTail.text(),
+      stderrTail: stderrTail.text(),
+      project: usedProject || '',
+      grep: grepUsed,
+    });
+    const rawOutput = [stderrTail.text(), stdoutTail.text()].filter(Boolean).join('\n').trim();
+    if (diagnostic.code !== 'aborted') {
+      // La UI ya muestra este evento como toast + línea en la consola.
+      emit(io, profileId, 'execution:warning', { message: diagnostic.message.split('\n')[0] });
+    }
+    tests = ids.map((id) => ({
+      id,
+      status: 'error',
+      duration: 0,
+      output: trimOutput(rawOutput, 2000),
+      errorMsg: diagnostic.message,
+      attachments: [],
+    }));
   }
 
   const summary = deriveSummary(tests, json && json.stats, totalDuration);
@@ -967,6 +1372,15 @@ module.exports = {
   isRunning,
   buildArgs,
   deriveGrep,
+  classifyRunFailure,
+  shellQuoteArg,
+  createEvidenceConfigOverride,
+  isDockerRuntime,
+  rewriteUrlHost,
+  buildDockerHostEnv,
+  resolveHostIp,
+  readKitEnvValue,
+  DOCKER_HOST_ENV_KEY,
   buildEvidenceEnv,
   EVIDENCE_ENV_DEFAULTS,
   collectAttachments,
